@@ -190,10 +190,8 @@ def compute(box: Box, now: datetime | None = None) -> dict[str, Any]:
     """What batocera/stats answers: see docs/internals.md."""
     now = dt_util.as_local(now or dt_util.now())
     today = now.date()
-    sessions = list(box.session_log.sessions)
+    sessions = box.played_sessions(now)
     running = box.running_session(now)
-    if running:
-        sessions = [s for s in sessions if not s.overlaps(running)] + [running]
 
     first = today - timedelta(days=DAYS - 1)
     per_day: dict[date, dict[str, float]] = {first + timedelta(days=i): {} for i in range(DAYS)}
@@ -203,8 +201,8 @@ def compute(box: Box, now: datetime | None = None) -> dict[str, Any]:
         for day, seconds in _days(session.start, session.end):
             if day in per_day:
                 per_day[day][session.system] = per_day[day].get(session.system, 0) + seconds
-        today_range.add(session, session is running)
-        month_range.add(session, session is running)
+        today_range.add(session, session == running)
+        month_range.add(session, session == running)
 
     days = [
         {"date": day.isoformat(),

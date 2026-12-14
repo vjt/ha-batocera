@@ -661,6 +661,14 @@ class Box:
             self.game or "",
         )
 
+    def played_sessions(self, now: datetime | None = None) -> list[Session]:
+        """The sessions kept, oldest first, the running one, as played so
+        far, in place of those it overlaps."""
+        sessions = self.session_log.sessions
+        if running := self.running_session(now):
+            return [s for s in sessions if not s.overlaps(running)] + [running]
+        return list(sessions)
+
     def _count(self, start: datetime, end: datetime) -> None:
         """Count a session as played from start to end, today's part of it
         that lies after counted_until."""
