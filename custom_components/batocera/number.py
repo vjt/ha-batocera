@@ -1,5 +1,5 @@
-"""The minutes of a Batocera box's limits: the daily limit, and how long
-before a stop the warning comes."""
+"""The minutes of a Batocera box's limits: the daily limit, the play block
+and its break, and how long before a stop the warning comes."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from .entity import BatoceraEntity
 # Key (the Box attribute, and the store's), name, most, step.
 MINUTES = (
     ("daily_limit", "Daily limit", 1440, 5),
+    ("play_block", "Play block", 1440, 5),
+    ("play_break", "Break", 1440, 5),
     ("warn_before", "Warning", 60, 1),
 )
 

@@ -16,9 +16,10 @@ from homeassistant.components.media_player import (
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from . import BatoceraConfigEntry
-from .box import BoxError, logo_type, logos_id
+from .box import Box, BoxError, logo_type, logos_id
 from .browse import (
     GameSearch,
     async_search_descriptions,
@@ -42,6 +43,14 @@ STATES = {
     "idle": MediaPlayerState.IDLE,
     "off": MediaPlayerState.OFF,
 }
+
+
+def _until(box: Box) -> str:
+    """When the lock lifts, for a message: the time, and the day when it is
+    not today; nothing when no time says so."""
+    if (at := box.allowed_at()) is None:
+        return ""
+    return at.strftime("%H:%M" if at.date() == dt_util.now().date() else "%Y-%m-%d %H:%M")
 
 
 async def async_setup_entry(
@@ -171,7 +180,7 @@ class BatoceraMediaPlayer(LiveEntity, MediaPlayerEntity):
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key=f"locked_{self.box.lock_reason}",
-                translation_placeholders=name,
+                translation_placeholders={**name, "until": _until(self.box)},
             )
         if not self.box.online or self.box.state == "off":
             raise ServiceValidationError(

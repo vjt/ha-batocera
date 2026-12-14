@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 import hashlib
@@ -24,7 +24,7 @@ from homeassistant.components.mqtt import ReceiveMessage
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.exceptions import Unauthorized
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_track_point_in_time, async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -243,6 +243,49 @@ def _game(system: str, row: Any) -> Game | None:
     )
 
 
+class Block(NamedTuple):
+    """The play in a row so far, in seconds, and the end of the break it
+    earned: None until the block is filled."""
+
+    played: float
+    break_until: datetime | None
+
+
+def play_block(
+    sessions: Sequence[Session], block: timedelta, pause: timedelta, now: datetime
+) -> Block:
+    """The play in a row and the break it earned, as of now.
+
+    sessions are oldest first and never overlap, the running one last and
+    ending now. Play is in a row while no pause as long as pause splits it.
+    Once it adds up to block, a break lasts pause from the end of that play:
+    it moves while the game that filled the block still runs, and a game
+    launched and ended within it counts for nothing."""
+    first = len(sessions) - 1
+    # Two sessions a pause apart have nothing of a block between them: the
+    # walk starts after the newest such gap.
+    while first > 0 and sessions[first].start - sessions[first - 1].end < pause:
+        first -= 1
+    played = timedelta()
+    last_end = until = None
+    for session in sessions[max(first, 0):]:
+        start = session.start
+        if until is not None:
+            if session.end <= until:
+                continue
+            # What ran past the break's end is new play.
+            start, played, until = max(start, until), timedelta(), None
+        played += session.end - start
+        last_end = session.end
+        if played >= block:
+            until = session.end + pause
+    if until is not None and until <= now:
+        played, until = timedelta(), None
+    elif until is None and last_end is not None and now - last_end >= pause:
+        played = timedelta()
+    return Block(played.total_seconds(), until)
+
+
 class Box:
     """State of one box, shared by all its entities."""
 
@@ -295,6 +338,10 @@ class Box:
         self.allowed_from = time(0)
         self.allowed_until = time(0)
         self.manual_lock = False
+        # After play_block minutes of play in a row, play_break minutes
+        # without games: off unless both are set.
+        self.play_block = 0
+        self.play_break = 0
         # Minutes before a stop at which the warning comes; 0 means none.
         self.warn_before = 5
 
@@ -315,6 +362,10 @@ class Box:
         self._cut = False
 
         self.lock_reason: str | None = None
+        # When no lock applies any more; None unlocked, and under the manual
+        # lock. A timer makes the lock lift then, not at the next minute.
+        self.locked_until: datetime | None = None
+        self._unlock: Callable[[], None] | None = None
         self._lock_sent: bool | None = None
         self._stop_sent: datetime | None = None
         self._warned: datetime | None = None
@@ -329,7 +380,8 @@ class Box:
             self.allowed_from = time.fromisoformat(data["allowed_from"])
             self.allowed_until = time.fromisoformat(data["allowed_until"])
             self.manual_lock = data["manual_lock"]
-            self.warn_before = data.get("warn_before", self.warn_before)  # older stores have none
+            for key in ("play_block", "play_break", "warn_before"):
+                setattr(self, key, data.get(key, getattr(self, key)))  # older stores have none
             if data.get("warned"):
                 self._warned = dt_util.parse_datetime(data["warned"])
             self.day = date.fromisoformat(data["day"])
@@ -361,6 +413,7 @@ class Box:
             async_track_time_interval(self.hass, self._tick, timedelta(minutes=1))
         )
         entry.async_on_unload(self._stop_renewing)
+        entry.async_on_unload(self._drop_unlock)
 
     # --- who may control the box -----------------------------------------
 
@@ -723,31 +776,97 @@ class Box:
                 closes += timedelta(days=1)
         return (closes - now).total_seconds() if inside else 0.0
 
-    def _limits_left(self, now: datetime) -> tuple[float | None, float | None]:
-        """Seconds left before the daily limit and before the window closes,
-        None for a limit that is not set."""
-        limit_left = self.daily_limit * 60 - self.playtime() if self.daily_limit else None
-        return limit_left, self._window_left(now)
+    def _window_opens(self, at: datetime) -> datetime:
+        """at when games are allowed then, else when the window next opens."""
+        if self._window_left(at) != 0:
+            return at
+        opens = datetime.combine(at.date(), self.allowed_from, at.tzinfo)
+        return opens if opens > at else opens + timedelta(days=1)
+
+    def _block(self, now: datetime) -> Block | None:
+        """The play in a row and its break; None while that rule is off."""
+        if not (self.play_block and self.play_break):
+            return None
+        return play_block(
+            self.played_sessions(now),
+            timedelta(minutes=self.play_block),
+            timedelta(minutes=self.play_break),
+            now,
+        )
+
+    def _limits_left(self, now: datetime, block: Block | None) -> dict[str, float]:
+        """Seconds of play left by reason, for the limits that are set: the
+        daily limit, the window, the play block (nothing in its break)."""
+        left: dict[str, float] = {}
+        if self.daily_limit:
+            left["limit"] = self.daily_limit * 60 - self.playtime()
+        if (window_left := self._window_left(now)) is not None:
+            left["window"] = window_left
+        if block is not None:
+            left["break"] = 0.0 if block.break_until else self.play_block * 60 - block.played
+        return left
 
     def minutes_left(self) -> int | None:
-        """Minutes of play left now; None when no limit or window applies."""
-        left = [s for s in self._limits_left(dt_util.now()) if s is not None]
-        return max(0, math.ceil(min(left) / 60)) if left else None
+        """Minutes of play left now; None when no limit applies."""
+        now = dt_util.now()
+        left = self._limits_left(now, self._block(now))
+        return max(0, math.ceil(min(left.values()) / 60)) if left else None
+
+    def _allowed_again(self, now: datetime, block: Block | None) -> datetime | None:
+        """When no lock applies any more: after the break, then after
+        midnight if today's limit is used up, then at the window's next
+        opening. None under the manual lock, which only a hand lifts."""
+        if self.manual_lock:
+            return None
+        at = now
+        if block is not None and block.break_until:
+            at = dt_util.as_local(block.break_until)
+        if self.daily_limit and at.date() == now.date():
+            if self.playtime() >= self.daily_limit * 60:
+                at = dt_util.start_of_local_day(now.date() + timedelta(days=1))
+        return self._window_opens(at)
+
+    def allowed_at(self) -> datetime | None:
+        """locked_until as a clock shows it: local, up to the next minute."""
+        if self.locked_until is None:
+            return None
+        at = dt_util.as_local(self.locked_until)
+        minute = at.replace(second=0, microsecond=0)
+        return minute if minute == at else minute + timedelta(minutes=1)
+
+    @callback
+    def _arm_unlock(self) -> None:
+        self._drop_unlock()
+        if self.locked_until is not None:
+            self._unlock = async_track_point_in_time(self.hass, self._tick, self.locked_until)
+
+    @callback
+    def _drop_unlock(self) -> None:
+        if self._unlock is not None:
+            self._unlock()
+            self._unlock = None
 
     @callback
     def _evaluate(self) -> None:
         now = dt_util.now()
-        limit_left, window_left = self._limits_left(now)
+        block = self._block(now)
+        left = self._limits_left(now, block)
         if self.manual_lock:
             self.lock_reason = "manual"
-        elif window_left == 0:
+        elif left.get("window") == 0:
             self.lock_reason = "window"
-        elif limit_left is not None and limit_left <= 0:
+        elif "limit" in left and left["limit"] <= 0:
             self.lock_reason = "limit"
+        elif left.get("break") == 0:
+            self.lock_reason = "break"
         else:
             self.lock_reason = None
 
         locked = self.lock_reason is not None
+        until = self._allowed_again(now, block) if locked else None
+        if until != self.locked_until:
+            self.locked_until = until
+            self._arm_unlock()
         if locked != self._lock_sent:
             self._lock_sent = locked
             self._publish("lock", "ON" if locked else "OFF", retain=True)
@@ -759,7 +878,6 @@ class Box:
                 self._stop_sent = now
                 self._publish("cmd", "stop")
             return
-        left = {r: s for r, s in (("limit", limit_left), ("window", window_left)) if s is not None}
         if not left or not self.warn_before:
             return
         reason = min(left, key=left.__getitem__)
@@ -792,6 +910,8 @@ class Box:
             "allowed_from": self.allowed_from.isoformat(),
             "allowed_until": self.allowed_until.isoformat(),
             "manual_lock": self.manual_lock,
+            "play_block": self.play_block,
+            "play_break": self.play_break,
             "warn_before": self.warn_before,
             "warned": self._warned.isoformat() if self._warned else None,
             "day": self.day.isoformat(),

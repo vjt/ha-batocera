@@ -466,7 +466,10 @@ async def test_settings_and_playtime_survive_restart(hass, mqtt_mock, entry, has
     await hass.async_block_till_done()
     assert hass.states.get("number.arcade_daily_limit").state == "90"
     assert hass.states.get("time.arcade_allowed_until").state == "21:30:00"
-    assert hass.states.get("number.arcade_warning").state == "5"  # not in a store of before
+    # Not in a store of before: no block, no break, the warning at 5.
+    assert hass.states.get("number.arcade_play_block").state == "0"
+    assert hass.states.get("number.arcade_break").state == "0"
+    assert hass.states.get("number.arcade_warning").state == "5"
     assert playtime(hass) == 25
     # A store of before kept the start of the last session counted, not its
     # end: that session, retained and seen again, is not counted twice.
@@ -477,6 +480,9 @@ async def test_settings_and_playtime_survive_restart(hass, mqtt_mock, entry, has
 
     await call(hass, "number", "set_value", "number.arcade_daily_limit", value=60)
     await call(hass, "number", "set_value", "number.arcade_warning", value=10)
+    await call(hass, "number", "set_value", "number.arcade_play_block", value=90)
+    await call(hass, "number", "set_value", "number.arcade_break", value=120)
     await advance(hass, freezer, seconds=5)
     data = hass_storage[f"batocera.{entry.entry_id}"]["data"]
     assert (data["daily_limit"], data["warn_before"], data["warned"]) == (60, 10, None)
+    assert (data["play_block"], data["play_break"]) == (90, 120)

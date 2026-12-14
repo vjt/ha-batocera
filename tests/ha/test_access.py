@@ -46,6 +46,8 @@ async def test_stop_is_for_admins_and_chosen_users(
 @pytest.mark.parametrize(
     "service",
     [("number", "set_value", "number.arcade_daily_limit", {"value": 30}),
+     ("number", "set_value", "number.arcade_play_block", {"value": 30}),
+     ("number", "set_value", "number.arcade_break", {"value": 30}),
      ("number", "set_value", "number.arcade_warning", {"value": 10}),
      ("time", "set_value", "time.arcade_allowed_from", {"time": "08:00:00"}),
      ("time", "set_value", "time.arcade_allowed_until", {"time": "20:00:00"}),

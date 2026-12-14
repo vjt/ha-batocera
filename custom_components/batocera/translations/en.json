@@ -168,6 +168,9 @@
     "locked_limit": {
       "message": "{name} is locked: today's playtime is used up."
     },
+    "locked_break": {
+      "message": "{name} is locked: a break until {until}."
+    },
     "offline": {
       "message": "{name} is not online."
     },

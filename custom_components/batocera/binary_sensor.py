@@ -35,8 +35,10 @@ class Playing(LiveEntity, BinarySensorEntity):
 
 
 class Locked(BatoceraEntity, BinarySensorEntity):
-    """On while games are not allowed: manual lock, outside the window, or
-    over the daily limit (the "reason" attribute)."""
+    """On while games are not allowed: manual lock, outside the window, over
+    the daily limit, or in the break after a block of play (the "reason"
+    attribute). "until" is when they are allowed again, to the minute; none
+    under the manual lock."""
 
     _attr_icon = "mdi:lock-clock"
 
@@ -46,7 +48,8 @@ class Locked(BatoceraEntity, BinarySensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, str | None]:
-        return {"reason": self.box.lock_reason}
+        until = self.box.allowed_at()
+        return {"reason": self.box.lock_reason, "until": until.isoformat() if until else None}
 
 
 class WakeOnLan(BatoceraEntity, BinarySensorEntity):
