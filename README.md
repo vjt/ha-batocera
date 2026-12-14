@@ -81,9 +81,10 @@ own count, with the years before.
   ha-batocera leaves that setting alone unless `wake_on_lan=on` is in
   `/userdata/system/ha-batocera/ha-batocera.conf`, and then turns it on,
   if it is off, each time the daemon starts.
-- **Limits**: a daily playtime cap, a time window in which games are allowed,
-  a manual lock, and a warning five minutes before the end. Batocera has no
-  user profiles, so limits apply to the whole box.
+- **Limits**: a daily playtime cap, a break after a block of play, a time
+  window in which games are allowed, a manual lock, and a warning some
+  minutes before the end, which the box says aloud once you give it a
+  voice. Batocera has no user profiles, so limits apply to the whole box.
 
 <p align="center">
   <img src="docs/page-offline.jpg" width="300" alt="The Batocera page on a phone: the box is off, OFFLINE, no signal from the box, a POWER ON button; the games are still there to browse">
@@ -198,18 +199,57 @@ Assistant decides, the box obeys:
   A box that goes away mid-game (a power cut, the network) counts until
   then; if the game was still running when the box is back, the time away
   counts too.
-- Five minutes before the limit or the end of the window, the integration
-  fires a `batocera_warning` event (`entry_id`, `name`, `reason`,
-  `minutes_left`), once per game session.
-- At the limit, outside the window or under the manual lock, the running game
-  is stopped, again every minute while one keeps running. While locked, the
-  page shows GAME OVER and launches are refused; a game started on the box
-  itself is stopped as soon as it starts, since Batocera ignores the hook's
-  exit code.
+- With "Play block" and "Break" both set (minutes; 0, the default, turns
+  the rule off), the box is locked for the break once that much was played
+  in a row. Play is in a row while no pause as long as the break splits it:
+  shorter pauses join the games around them, a longer one starts a new
+  block. The break counts from the moment the game stopped, and a game
+  launched during it is stopped at once and changes nothing. Play counts as
+  for the daily limit: from a game's launch to its end, its own pauses
+  included, EmulationStation's menus not. Blocks and breaks go on across
+  midnight, and across restarts of Home Assistant and of the box.
+- "Warning" minutes (5 by default, 0 for none) before the daily limit, the
+  break or the end of the window, the integration fires a `batocera_warning`
+  event (`entry_id`, `name`, `reason`, `minutes_left`), once per game
+  session.
+- At the daily limit, after a full block, outside the window or under the
+  manual lock, the running game is stopped, again every minute while one
+  keeps running. While locked, the page shows GAME OVER and launches are
+  refused; a game started on the box itself is stopped as soon as it starts,
+  since Batocera ignores the hook's exit code.
+- `binary_sensor.<box>_locked` says why in `reason` (`manual`, `window`,
+  `limit` or `break`: the first that applies) and, in `until`, when games
+  are allowed again, to the minute: the end of the break, then midnight if
+  today's limit is used up, then the window's next opening if it is closed
+  by then. So a break that would end after the window closed says the next
+  opening. Under the manual lock there is no `until`. The lock lifts at
+  that time, and in a break the page says BREAK UNTIL 15:30.
 
 When "allowed until" is earlier than "allowed from", the window spans
-midnight; when they are equal, there is no window. The warning is an event,
-so you choose how to deliver it:
+midnight; when they are equal, there is no window.
+
+### Said from the TV
+
+Pick a text-to-speech entity as "Voice" in the integration's options
+(Settings, Devices & services, Batocera, Configure) and the box speaks, in
+English, over the game's sound:
+
+| When | What |
+|------|------|
+| the warning | "10 minutes left. Then it is time for a break of 2 hours." Before the daily limit, "Then no more games today."; before the window closes, "Then it is time to stop." |
+| the running game is stopped | "Time is up. 2 hours of break now. You can play again at 3 30." At the daily limit, "That's all for today. You can play again tomorrow." |
+| a game is launched while locked | "No games now. You can play again at 3 30." |
+
+The time is the lock's `until`, "tomorrow" when it is on a later day; the
+manual lock names none. Any text-to-speech engine of your Home Assistant
+does; "Voice language" and "Voice name" are for engines with several, as
+the engine names them. Home Assistant makes the audio and the daemon plays
+it on the box's audio output, so it is heard while the TV shows the box.
+Without a voice, the default, nothing is said. A daemon from before this
+does not listen and stays silent: Home Assistant updates the ones it
+installed, the others run `get.sh` again.
+
+The warning is an event too, so you can also deliver it your way:
 
 ```yaml
 automation:
@@ -226,7 +266,7 @@ automation:
 ```
 
 Different limits on different days are an automation that sets
-`number.<box>_daily_limit` (or the window) at midnight.
+`number.<box>_daily_limit` (or the window, or the block) at midnight.
 
 ## Entities
 
@@ -242,9 +282,11 @@ For a box named "Arcade":
 | `sensor.arcade_playtime_today` | minutes played since local midnight |
 | `button.arcade_stop_game` | quits the running game |
 | `number.arcade_daily_limit` | daily limit in minutes, 0 = none |
+| `number.arcade_play_block`, `number.arcade_break` | minutes of play in a row before a break, and minutes of break; 0 = off |
+| `number.arcade_warning` | minutes before a stop at which the warning comes, 5 by default, 0 = none |
 | `time.arcade_allowed_from`, `time.arcade_allowed_until` | the window in which games are allowed |
 | `switch.arcade_manual_lock` | locks the box until turned off |
-| `binary_sensor.arcade_locked` | on while games are not allowed; attribute `reason`: `manual`, `window` or `limit` |
+| `binary_sensor.arcade_locked` | on while games are not allowed; attributes `reason`: `manual`, `window`, `limit` or `break`, and `until`: when they are allowed again |
 
 The entities that mirror the box become unavailable when it is unreachable,
 and the media player shows "off" after a clean shutdown. Playtime and limits
@@ -278,9 +320,15 @@ restrict it. The installer points out the same, and `es_web_notifier`
 
 - **Broker unreachable.** The daemon keeps enforcing the last lock it
   received, but starts unlocked until the broker delivers it, and Home
-  Assistant cannot stop a game while the broker is down.
-- **On-screen warning.** The five-minute warning does not show inside the
-  running game.
+  Assistant cannot stop a game while the broker is down: a break that ends
+  meanwhile keeps the box locked until the broker is back, one that should
+  begin does not.
+- **On-screen warning.** The warning is said, once the box has a voice, but
+  nothing shows inside the running game.
+- **Home Assistant down.** While it is, nothing is stopped; once back, a
+  game still running past its block is stopped and the break counts from
+  then. Of the games that ended meanwhile only the last is known: the box
+  keeps one `last_session`.
 - **Pause has no feedback.** The pause hotkey toggles and nothing reports
   back: pausing from the pad leaves `paused` wrong until the game ends. Play
   time keeps counting while paused.

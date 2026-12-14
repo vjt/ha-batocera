@@ -15,9 +15,9 @@ flowchart LR
     daemon -->|"stop"| swiss[batocera-es-swissknife]
   end
   daemon -->|"state, screen, catalog/*, resp/*"| broker[MQTT broker]
-  broker -->|"cmd, lock, req, watch"| daemon
+  broker -->|"cmd, lock, req, watch, say"| daemon
   broker -->|"what the box publishes"| ha["Home Assistant: media player, page, limits"]
-  ha -->|"cmd, lock, req, watch"| broker
+  ha -->|"cmd, lock, req, watch, say"| broker
 ```
 
 - Batocera runs every executable in `/userdata/system/scripts/` when a game
@@ -47,6 +47,18 @@ flowchart LR
   (mode 600), never on a command line where `ps` would show them.
 - `stop` runs `batocera-es-swissknife --emukill`; if the launcher is still
   alive 5 seconds later, the daemon kills its process tree.
+- The break after a block of play is not stored anywhere: Home Assistant
+  works it out, at every message of the box and every minute, from the
+  sessions it keeps (see Play statistics), the running one, the two numbers
+  and the time. While locked it knows when the lock ends, and looks again
+  at that instant.
+- What the box says, the warning before a stop and the stop, is a sentence
+  Home Assistant has the text-to-speech engine of its options make as an
+  MP3, and publishes on `say` after `lock` and `cmd`. The daemon gives it to
+  `ffmpeg` on stdin, which plays it on the box's audio server (PipeWire's
+  PulseAudio: `-f pulse`), over the game's sound, while the daemon goes on;
+  a new sentence ends the one still playing. Home Assistant drops what an
+  engine takes more than 30 seconds to make.
 - A launch quits the running game first, then asks EmulationStation to launch
   the new one, as if it were picked in its menus: the hook, the lock and the
   limits see an ordinary launch.
@@ -199,6 +211,7 @@ All under `batocera/<device>/` (the prefix is set by `topic_prefix` and
 | `lock` | yes | Home Assistant | `ON` / `OFF` |
 | `req` | no | Home Assistant | JSON: a request, see below |
 | `watch` | no | Home Assistant | `live`: someone watches, send live frames for 60 seconds; `off`: nobody does |
+| `say` | no | Home Assistant | JSON `{"audio": "<base64 of an MP3>"}`, at most 512 KB of audio: played once on the box's audio output |
 | `resp/<id>` | no | box | JSON: the answer to request `<id>` |
 
 An empty retained message clears the topic. When a game ends, `last_session`
@@ -219,9 +232,9 @@ magic packet; a field it cannot tell is empty. Home Assistant shows them as
 the diagnostic Wake-on-LAN binary sensor.
 
 If your broker uses ACLs, the box needs to publish to `batocera/<device>/#`
-and to subscribe to its `cmd`, `lock`, `req`, `watch`, `availability` and
-`catalog/index` topics; Home Assistant needs to read `batocera/<device>/#` and
-to publish `cmd`, `lock`, `req` and `watch`.
+and to subscribe to its `cmd`, `lock`, `req`, `watch`, `say`, `availability`
+and `catalog/index` topics; Home Assistant needs to read `batocera/<device>/#`
+and to publish `cmd`, `lock`, `req`, `watch` and `say`.
 
 ### The catalog
 
