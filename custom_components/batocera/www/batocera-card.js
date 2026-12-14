@@ -37,7 +37,9 @@ const STRINGS = {
     manual: "LOCKED BY HAND",
     window: "OUTSIDE PLAY HOURS",
     limit: "NO TIME LEFT TODAY",
+    break: "BREAK",
   },
+  breakUntil: (time) => `BREAK UNTIL ${time}`,
   insertCoin: "INSERT COIN",
   insertCoinNote: "PICK A GAME",
   paused: "PAUSED",
@@ -163,6 +165,13 @@ const clock = (seconds) => {
 };
 // 1:05 for 65 minutes, for the time left.
 const hm = (minutes) => `${Math.floor(minutes / 60)}:${pad(minutes % 60)}`;
+// Why the box is locked. A break says until when: the lock's "until" as it
+// is written, in Home Assistant's time zone, whatever the browser's is.
+const lockNote = (lock) => {
+  const { reason, until } = lock.attributes;
+  const time = reason === "break" && /T(\d\d:\d\d)/.exec(until || "");
+  return time ? STRINGS.breakUntil(time[1]) : STRINGS.lockReasons[reason] || "";
+};
 // 1h 05m or 25m, for the time a game was played in all.
 const duration = (seconds) => {
   const m = Math.max(1, Math.round(seconds / 60));
@@ -1482,7 +1491,7 @@ class BatoceraCard extends HTMLElement {
     let why = "";
     if (!this._control) why = STRINGS.browseOnly;
     else if (!online) why = STRINGS.offline;
-    else if (locked) why = STRINGS.lockReasons[lock.attributes.reason] || STRINGS.locked;
+    else if (locked) why = lockNote(lock) || STRINGS.locked;
     this.$.smsg.textContent = sheet.message || why;
     this.$.start.classList.toggle("hidden", !this._control || same);
     this.$.start.disabled = !!why || !!sheet.until;
@@ -1915,7 +1924,7 @@ class BatoceraCard extends HTMLElement {
     if (!online) {
       [big, note, kind] = [STRINGS.offline, STRINGS.offlineNote, "offline"];
     } else if (locked) {
-      [big, note, kind] = [STRINGS.locked, STRINGS.lockReasons[lock.attributes.reason] || "", "locked"];
+      [big, note, kind] = [STRINGS.locked, lockNote(lock), "locked"];
     } else if (!playing) {
       [big, note, kind] = [STRINGS.insertCoin, this._control ? STRINGS.insertCoinNote : STRINGS.browseOnly, "coin"];
     }

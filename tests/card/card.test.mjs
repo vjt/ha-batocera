@@ -300,6 +300,13 @@ test("offline and locked banners", async () => {
   assert.equal(t.text(".banner .note"), "NO TIME LEFT TODAY");
   await t.set(idleStates({ "binary_sensor.arcade_locked": s("on", { reason: "window" }) }));
   assert.equal(t.text(".banner .note"), "OUTSIDE PLAY HOURS");
+  // A break says until when, as Home Assistant's clock reads.
+  const until = "2026-03-02T15:30:00-08:00";
+  await t.set(idleStates({ "binary_sensor.arcade_locked": s("on", { reason: "break", until }) }));
+  assert.equal(t.text(".banner .big"), "GAME OVER — LOCKED");
+  assert.equal(t.text(".banner .note"), "BREAK UNTIL 15:30");
+  await t.set(idleStates({ "binary_sensor.arcade_locked": s("on", { reason: "break", until: null }) }));
+  assert.equal(t.text(".banner .note"), "BREAK");
 });
 
 test("browse only for those who may not play", async () => {
@@ -1098,6 +1105,11 @@ test("locked, offline or not allowed: no start", async () => {
   assert.ok(t.$(".start").disabled);
   assert.equal(t.text(".smsg"), "LOCKED BY HAND");
   assert.ok(t.$(".sheet .art").classList.contains("none"));
+  await t.set(idleStates({
+    "binary_sensor.arcade_locked": s("on", { reason: "break", until: "2026-03-02T15:30:00-08:00" }),
+  }));
+  assert.ok(t.$(".start").disabled);
+  assert.equal(t.text(".smsg"), "BREAK UNTIL 15:30");
   await t.set(idleStates({ "media_player.arcade": s("off") }));
   assert.equal(t.text(".smsg"), "OFFLINE");
   const u = await mount(idleStates(), { control: false });
