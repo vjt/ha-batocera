@@ -43,6 +43,8 @@ ES_SETTINGS = Path("/userdata/system/configs/emulationstation/es_settings.cfg")
 # Batocera's hotkeygen (41 and later) keeps the hotkeys of the running
 # emulator here; 43 writes JSON. Later releases may move it to D-Bus.
 HOTKEYS = Path("/var/run/hotkeygen.context")
+# hotkeygen's init script: S90hotkeygen up to Batocera 43, S30hotkeygen in 44.
+INIT_D = Path("/etc/init.d")
 
 CHECK_EVERY = 15        # seconds between launcher pid checks
 STOP_GRACE = 5          # seconds the launcher gets to exit after --emukill
@@ -1546,9 +1548,12 @@ class Daemon:
         # exit keys (LEFTALT+F4) held on hotkeygen's keyboard: the next game
         # would then be closed as soon as it starts. Restarting hotkeygen
         # drops its keyboard, and the keys with it.
+        init = sorted(INIT_D.glob("S[0-9][0-9]hotkeygen"))
+        if not init:
+            log.warning("hotkeygen restart: no %s/S??hotkeygen", INIT_D)
+            return
         try:
-            self.run(["/etc/init.d/S90hotkeygen", "restart"],
-                     capture_output=True, timeout=30)
+            self.run([str(init[0]), "restart"], capture_output=True, timeout=30)
         except (OSError, subprocess.SubprocessError) as err:
             log.warning("hotkeygen restart: %s", err)
 

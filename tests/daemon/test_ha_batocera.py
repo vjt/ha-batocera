@@ -1988,7 +1988,10 @@ class DaemonTest(TempDirTest):
         self.assertIsNotNone(self.d.game)
 
     def test_stop_command(self):
-        with self.assertLogs(hb.log, "INFO"):
+        init = self.tmp / "init.d"
+        init.mkdir()
+        (init / "S30hotkeygen").touch()  # Batocera 44's name
+        with self.assertLogs(hb.log, "INFO"), mock.patch.object(hb, "INIT_D", init):
             self.d.on_mqtt("batocera/test/cmd stop")  # nothing running: no-op
             self.assertEqual(self.run.calls, [])
             self.d.on_line(self.start_line())
@@ -1999,7 +2002,7 @@ class DaemonTest(TempDirTest):
         # emukill's exit can leave the exit keys held: hotkeygen is restarted
         # once the game is gone, so the next one is not closed at its start.
         self.assertEqual(self.run.calls, [(["batocera-es-swissknife", "--emukill"], None),
-                                          (["/etc/init.d/S90hotkeygen", "restart"], None)])
+                                          ([str(init / "S30hotkeygen"), "restart"], None)])
 
     def test_unknown_command(self):
         with self.assertLogs(hb.log, "WARNING"):
