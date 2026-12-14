@@ -129,10 +129,18 @@
   "options": {
     "step": {
       "init": {
-        "title": "Who may play",
+        "title": "Who may play, and the voice",
         "description": "Everyone who can open Home Assistant sees what is playing and browses the games. Launching, pausing and stopping games, and shutting the box down and powering it on, is for admins, and for the users picked here. Automations may always do it.",
         "data": {
-          "control_users": "Users who may launch, pause and stop games, and power the box on and off"
+          "control_users": "Users who may launch, pause and stop games, and power the box on and off",
+          "voice": "Voice",
+          "voice_language": "Voice language",
+          "voice_name": "Voice name"
+        },
+        "data_description": {
+          "voice": "A text-to-speech entity. With one, the box says the warning before a stop and, at the stop, when games are allowed again, in English, on its audio output. Empty, nothing is said.",
+          "voice_language": "For an engine with several languages: the one to speak, as the engine names it, like en-US. Empty, the engine's own.",
+          "voice_name": "For an engine with several voices: one of them, as the engine names it. Empty, the engine's own."
         },
         "sections": {
           "advanced": {

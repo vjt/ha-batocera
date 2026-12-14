@@ -20,6 +20,8 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
@@ -34,6 +36,9 @@ from .const import (
     CONF_CONTROL_USERS,
     CONF_MQTT_LOGIN,
     CONF_TOPIC,
+    CONF_VOICE,
+    CONF_VOICE_LANGUAGE,
+    CONF_VOICE_NAME,
     CONF_WAKE_BROADCAST,
     CONF_WAKE_MAC,
     DEFAULT_HOST,
@@ -273,21 +278,37 @@ def _wake_options(fields: Mapping[str, Any]) -> tuple[dict[str, str], str | None
     return options, None
 
 
+# The voice that says the warning and the stop on the box: any tts entity,
+# and what an engine with several languages or voices is asked for. With no
+# entity nothing is said.
+VOICE = (CONF_VOICE, CONF_VOICE_LANGUAGE, CONF_VOICE_NAME)
+
+
+def _voice_options(fields: Mapping[str, Any]) -> dict[str, str]:
+    """The voice fields that are filled in."""
+    return {key: text for key in VOICE if (text := str(fields.get(key) or "").strip())}
+
+
 class BatoceraOptionsFlow(OptionsFlow):
     """Who may launch, pause and stop games, and power the box on and off,
-    besides admins; under Advanced, where to wake the box."""
+    besides admins; the voice that speaks on the box; under Advanced, where
+    to wake the box."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         options = self.config_entry.options
         picked = options.get(CONF_CONTROL_USERS, [])
+        voice = _voice_options(options)
         wake = {k: options[k] for k in (CONF_WAKE_MAC, CONF_WAKE_BROADCAST) if k in options}
         if user_input is not None:
             picked = user_input.get(CONF_CONTROL_USERS, [])
+            voice = _voice_options(user_input)
             wake = dict(user_input.get(ADVANCED, {}))
             checked, error = _wake_options(wake)
             if error is None:
-                return self.async_create_entry(data={CONF_CONTROL_USERS: picked, **checked})
+                return self.async_create_entry(
+                    data={CONF_CONTROL_USERS: picked, **voice, **checked}
+                )
             errors["base"] = error
         users = [
             u
@@ -307,6 +328,9 @@ class BatoceraOptionsFlow(OptionsFlow):
                         multiple=True,
                     )
                 ),
+                vol.Optional(CONF_VOICE): EntitySelector(EntitySelectorConfig(domain="tts")),
+                vol.Optional(CONF_VOICE_LANGUAGE): str,
+                vol.Optional(CONF_VOICE_NAME): str,
                 # Optional: what calls the flow without it sets no override.
                 vol.Optional(ADVANCED, default={}): section(
                     WAKE_SCHEMA, {"collapsed": not (wake or errors)}
@@ -315,6 +339,6 @@ class BatoceraOptionsFlow(OptionsFlow):
         )
         return self.async_show_form(
             step_id="init",
-            data_schema=self.add_suggested_values_to_schema(schema, {ADVANCED: wake}),
+            data_schema=self.add_suggested_values_to_schema(schema, {**voice, ADVANCED: wake}),
             errors=errors,
         )

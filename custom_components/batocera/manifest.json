@@ -1,7 +1,7 @@
 {
   "domain": "batocera",
   "name": "Batocera",
-  "after_dependencies": ["hassio", "lovelace"],
+  "after_dependencies": ["hassio", "lovelace", "tts"],
   "codeowners": ["@vjt"],
   "config_flow": true,
   "dependencies": ["frontend", "http", "mqtt"],

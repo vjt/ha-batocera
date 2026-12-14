@@ -28,9 +28,11 @@ from homeassistant.helpers.event import async_track_point_in_time, async_track_t
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from . import speech
 from .const import (
     CONF_CONTROL_USERS,
     CONF_TOPIC,
+    CONF_VOICE,
     CONF_WAKE_BROADCAST,
     CONF_WAKE_MAC,
     DOMAIN,
@@ -366,6 +368,9 @@ class Box:
         # lock. A timer makes the lock lift then, not at the next minute.
         self.locked_until: datetime | None = None
         self._unlock: Callable[[], None] | None = None
+        # When the box last went from unlocked to locked: a game running
+        # since before was caught by the lock, one started after defies it.
+        self._locked_since: datetime | None = None
         self._lock_sent: bool | None = None
         self._stop_sent: datetime | None = None
         self._warned: datetime | None = None
@@ -852,17 +857,20 @@ class Box:
         block = self._block(now)
         left = self._limits_left(now, block)
         if self.manual_lock:
-            self.lock_reason = "manual"
+            reason = "manual"
         elif left.get("window") == 0:
-            self.lock_reason = "window"
+            reason = "window"
         elif "limit" in left and left["limit"] <= 0:
-            self.lock_reason = "limit"
+            reason = "limit"
         elif left.get("break") == 0:
-            self.lock_reason = "break"
+            reason = "break"
         else:
-            self.lock_reason = None
+            reason = None
+        if reason and not self.lock_reason:
+            self._locked_since = now
+        self.lock_reason = reason
 
-        locked = self.lock_reason is not None
+        locked = reason is not None
         until = self._allowed_again(now, block) if locked else None
         if until != self.locked_until:
             self.locked_until = until
@@ -877,6 +885,7 @@ class Box:
             if self._stop_sent is None or now - self._stop_sent >= RESEND_STOP:
                 self._stop_sent = now
                 self._publish("cmd", "stop")
+                self._say(self._stop_sentence(now))
             return
         if not left or not self.warn_before:
             return
@@ -884,14 +893,32 @@ class Box:
         if left[reason] <= self.warn_before * 60 and self._warned != self.started_at:
             self._warned = self.started_at
             self._save()  # a restart does not warn again
+            minutes = math.ceil(left[reason] / 60)
             self.hass.bus.async_fire(
                 EVENT_WARNING,
                 {
                     "entry_id": self.entry_id,
                     "name": self.name,
                     "reason": reason,
-                    "minutes_left": math.ceil(left[reason] / 60),
+                    "minutes_left": minutes,
                 },
+            )
+            self._say(speech.warning(minutes, reason, self.play_break))
+
+    def _stop_sentence(self, now: datetime) -> str:
+        """What a stop says: to a game the lock came upon, that time is up;
+        to one launched under the lock, that there are no games now."""
+        until = self.allowed_at()
+        if self.started_at and self._locked_since and self.started_at >= self._locked_since:
+            return speech.no_games(until, now)
+        return speech.time_up(self.lock_reason or "", self.play_break, until, now)
+
+    def _say(self, text: str) -> None:
+        """Say text on the box, with the voice of the options: without one,
+        nothing is said."""
+        if self.entry.options.get(CONF_VOICE):
+            self.entry.async_create_background_task(
+                self.hass, speech.async_say(self.hass, self, text), "batocera say"
             )
 
     @callback
