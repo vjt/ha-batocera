@@ -45,7 +45,6 @@ _LOGGER = logging.getLogger(__name__)
 # the daemon's lease (LIVE_LEASE) is longer, so one lost message is no gap.
 WATCH_RENEW = timedelta(seconds=20)
 
-WARN_BEFORE = timedelta(minutes=5)
 RESEND_STOP = timedelta(minutes=1)
 CATALOG_MAX = 32 * 1024 * 1024  # never inflate a catalog message beyond this
 LOGO_MAX = 256 * 1024  # system logos bigger than this are ignored
@@ -296,6 +295,8 @@ class Box:
         self.allowed_from = time(0)
         self.allowed_until = time(0)
         self.manual_lock = False
+        # Minutes before a stop at which the warning comes; 0 means none.
+        self.warn_before = 5
 
         # Playtime of the sessions that ended today.
         self.day = dt_util.now().date()
@@ -328,6 +329,9 @@ class Box:
             self.allowed_from = time.fromisoformat(data["allowed_from"])
             self.allowed_until = time.fromisoformat(data["allowed_until"])
             self.manual_lock = data["manual_lock"]
+            self.warn_before = data.get("warn_before", self.warn_before)  # older stores have none
+            if data.get("warned"):
+                self._warned = dt_util.parse_datetime(data["warned"])
             self.day = date.fromisoformat(data["day"])
             self.played = data["played"]
             if data.get("counted_until"):
@@ -756,11 +760,12 @@ class Box:
                 self._publish("cmd", "stop")
             return
         left = {r: s for r, s in (("limit", limit_left), ("window", window_left)) if s is not None}
-        if not left:
+        if not left or not self.warn_before:
             return
         reason = min(left, key=left.__getitem__)
-        if left[reason] <= WARN_BEFORE.total_seconds() and self._warned != self.started_at:
+        if left[reason] <= self.warn_before * 60 and self._warned != self.started_at:
             self._warned = self.started_at
+            self._save()  # a restart does not warn again
             self.hass.bus.async_fire(
                 EVENT_WARNING,
                 {
@@ -787,6 +792,8 @@ class Box:
             "allowed_from": self.allowed_from.isoformat(),
             "allowed_until": self.allowed_until.isoformat(),
             "manual_lock": self.manual_lock,
+            "warn_before": self.warn_before,
+            "warned": self._warned.isoformat() if self._warned else None,
             "day": self.day.isoformat(),
             "played": self.played,
             "counted_until": self.counted_until.isoformat() if self.counted_until else None,

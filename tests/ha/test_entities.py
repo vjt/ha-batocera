@@ -5,6 +5,7 @@ import json
 
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.util import dt as dt_util
+import pytest
 from pytest_homeassistant_custom_component.common import (
     async_capture_events,
     async_fire_mqtt_message,
@@ -357,6 +358,52 @@ async def test_daily_limit_warns_then_stops(hass, mqtt_mock, setup, freezer):
     assert hass.states.get("binary_sensor.arcade_locked").state == STATE_OFF
 
 
+@pytest.mark.parametrize(("lead", "warned"), [(10, [10]), (0, [])])
+async def test_the_warning_comes_when_its_number_says(
+    hass, mqtt_mock, setup, freezer, lead, warned
+):
+    warnings = async_capture_events(hass, "batocera_warning")
+    assert hass.states.get("number.arcade_warning").state == "5"
+    await call(hass, "number", "set_value", "number.arcade_warning", value=lead)
+    await call(hass, "number", "set_value", "number.arcade_daily_limit", value=60)
+    await play(hass, minutes_ago=45)
+    assert warnings == []
+    await advance(hass, freezer, minutes=5)
+    assert [e.data["minutes_left"] for e in warnings] == warned
+    await advance(hass, freezer, minutes=9)
+    assert [e.data["minutes_left"] for e in warnings] == warned
+
+
+async def test_a_restart_does_not_warn_again(hass, mqtt_mock, entry, hass_storage, freezer):
+    freezer.move_to("2026-03-02T10:00:00-08:00")
+    warnings = async_capture_events(hass, "batocera_warning")
+    hass_storage[f"batocera.{entry.entry_id}"] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": f"batocera.{entry.entry_id}",
+        "data": {
+            "daily_limit": 30,
+            "allowed_from": "00:00:00",
+            "allowed_until": "00:00:00",
+            "manual_lock": False,
+            "warn_before": 5,
+            "warned": "2026-03-02T09:34:00-08:00",  # the running game was
+            "day": "2026-03-02",
+            "played": 0.0,
+            "counted_until": None,
+        },
+    }
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    started = await play(hass, minutes_ago=26)
+    assert hass.states.get("media_player.arcade").attributes["minutes_left"] == 4
+    assert warnings == []
+    await advance(hass, freezer, seconds=5)
+    await end(hass, started)
+    await play(hass)  # the next game is warned
+    assert len(warnings) == 1
+
+
 async def test_time_window(hass, mqtt_mock, setup, freezer):
     warnings = async_capture_events(hass, "batocera_warning")
     # It is 10:00.
@@ -419,6 +466,7 @@ async def test_settings_and_playtime_survive_restart(hass, mqtt_mock, entry, has
     await hass.async_block_till_done()
     assert hass.states.get("number.arcade_daily_limit").state == "90"
     assert hass.states.get("time.arcade_allowed_until").state == "21:30:00"
+    assert hass.states.get("number.arcade_warning").state == "5"  # not in a store of before
     assert playtime(hass) == 25
     # A store of before kept the start of the last session counted, not its
     # end: that session, retained and seen again, is not counted twice.
@@ -428,5 +476,7 @@ async def test_settings_and_playtime_survive_restart(hass, mqtt_mock, entry, has
     assert playtime(hass) == 25
 
     await call(hass, "number", "set_value", "number.arcade_daily_limit", value=60)
+    await call(hass, "number", "set_value", "number.arcade_warning", value=10)
     await advance(hass, freezer, seconds=5)
-    assert hass_storage[f"batocera.{entry.entry_id}"]["data"]["daily_limit"] == 60
+    data = hass_storage[f"batocera.{entry.entry_id}"]["data"]
+    assert (data["daily_limit"], data["warn_before"], data["warned"]) == (60, 10, None)
