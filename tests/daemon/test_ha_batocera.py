@@ -469,6 +469,126 @@ class LiveTest(unittest.TestCase):
         self.assertIn("batocera/test/watch", topics)
 
 
+class Players:
+    """Stands in for subprocess.Popen: each ffmpeg it starts has read its
+    stdin, and plays on until its poll() says how it ended."""
+
+    def __init__(self):
+        self.started = []
+
+    def __call__(self, cmd, stdin=None, stderr=None, env=None, **kwargs):
+        player = mock.Mock(cmd=cmd, audio=stdin.read(), errors=stderr, env=env)
+        player.poll.return_value = None
+        self.started.append(player)
+        return player
+
+
+class SayTest(unittest.TestCase):
+    """A sentence from Home Assistant, played by ffmpeg on the box's audio
+    output while the daemon goes on."""
+
+    def setUp(self):
+        self.run = Recorder()
+        self.d = hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=self.run, now=Clock())
+        self.players = Players()
+        self.addCleanup(self.hush)
+
+    def hush(self):
+        if self.d.saying:  # a fake player, left playing: nothing else closes its stderr
+            self.d.saying[1].close()
+
+    def line(self, audio):
+        return "batocera/test/say " + json.dumps({"audio": base64.b64encode(audio).decode()})
+
+    def say(self, audio):
+        with mock.patch.object(hb.subprocess, "Popen", self.players):
+            self.d.on_mqtt(self.line(audio))
+
+    def test_subscribes_to_say(self):
+        with mock.patch.object(hb.subprocess, "Popen") as popen:
+            self.d.spawn_sub()
+        args = popen.call_args.args[0]
+        topics = [args[i + 1] for i, a in enumerate(args) if a == "-t"]
+        self.assertIn("batocera/test/say", topics)
+
+    def test_plays_what_it_gets(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.say(b"ID3 an mp3")
+        [player] = self.players.started
+        self.assertEqual(player.cmd, ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "mp3",
+                                      "-i", "-", "-f", "pulse", "ha-batocera"])
+        self.assertEqual(player.audio, b"ID3 an mp3")
+        # Batocera's audio server, and the rest of the environment.
+        self.assertEqual(player.env["XDG_RUNTIME_DIR"], "/var/run")
+        self.assertEqual(player.env["XDG_CONFIG_HOME"], "/x")
+        player.wait.assert_not_called()  # the daemon goes on meanwhile
+        self.assertEqual(self.run.calls, [])
+
+    def test_drops_what_is_no_sentence(self):
+        with self.assertLogs(hb.log, "WARNING") as logs, \
+                mock.patch.object(hb.subprocess, "Popen", self.players):
+            for payload in ("not json", "[1]", '{"sound": "QQ=="}', '{"audio": 5}',
+                            '{"audio": "not base64!"}', '{"audio": ""}'):
+                self.d.on_mqtt("batocera/test/say " + payload)
+            self.d.on_mqtt(self.line(b"x" * (hb.SAY_MAX + 1)))
+        self.assertEqual(len(logs.output), 7)
+        self.assertEqual(self.players.started, [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.say(b"x" * hb.SAY_MAX)
+        self.assertEqual(len(self.players.started[0].audio), hb.SAY_MAX)
+
+    def test_a_new_one_ends_the_one_playing(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.say(b"first")
+            self.say(b"second")
+        first, second = self.players.started
+        first.kill.assert_called_once()
+        first.wait.assert_called_once()
+        second.kill.assert_not_called()
+        self.assertIs(self.d.saying[0], second)
+
+    def test_a_failed_player_is_logged(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.say(b"words")
+        [player] = self.players.started
+        with self.assertNoLogs(hb.log, "WARNING"):
+            self.d.tick()  # still playing
+        self.assertIsNotNone(self.d.saying)
+        player.errors.write(b"Connection refused\n")
+        player.poll.return_value = 1
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.tick()
+        self.assertEqual(logs.output, ["WARNING:ha-batocera:say: ffmpeg: rc 1 Connection refused"])
+        self.assertIsNone(self.d.saying)
+
+        with self.assertLogs(hb.log, "INFO"):
+            self.say(b"more words")
+        self.players.started[-1].poll.return_value = 0
+        with self.assertNoLogs(hb.log, "WARNING"):
+            self.d.tick()
+        self.assertIsNone(self.d.saying)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_real_ffmpeg_reads_the_mp3(self):
+        mp3 = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                              "sine=duration=0.2", "-f", "mp3", "-"],
+                             capture_output=True, check=True).stdout
+        # Decoded as on the box, but to nowhere: there is no audio server here.
+        with mock.patch.object(hb, "SAY", hb.SAY[:-3] + ["-f", "null", "-"]):
+            with self.assertLogs(hb.log, "INFO"):
+                self.d.on_mqtt(self.line(mp3))
+            self.assertEqual(self.d.saying[0].wait(timeout=20), 0)
+            with self.assertNoLogs(hb.log, "WARNING"):
+                self.d.tick()
+            with self.assertLogs(hb.log, "INFO"):
+                self.d.on_mqtt(self.line(b"not an mp3"))
+            self.assertNotEqual(self.d.saying[0].wait(timeout=20), 0)
+            with self.assertLogs(hb.log, "WARNING") as logs:
+                self.d.tick()
+        self.assertRegex(logs.output[0], "^WARNING:ha-batocera:say: ffmpeg: rc [0-9]+ ")
+        self.assertIn("Invalid data", logs.output[0])
+
+
 class CatalogTest(TempDirTest):
     def build(self, kid=False, games=None, settings=None):
         settings = dict(settings or {}, **({"UIMode": "Kid"} if kid else {}))

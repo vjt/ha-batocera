@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ha-batocera daemon: publish what Batocera is playing to MQTT, obey stop/lock,
-shut the box down when asked, and tell how to wake it.
+shut the box down when asked, tell how to wake it, and say what Home
+Assistant sends on the box's audio output.
 
 Standard library only. The broker is reached through the mosquitto_pub and
 mosquitto_sub binaries that Batocera ships; their options (host, port,
@@ -82,9 +83,15 @@ SCREEN_WIDTH = 640      # screenshot width, pixels
 LIVE_EVERY = 1          # seconds between frames while someone watches the live screen
 LIVE_WIDTH = 1280       # live frame width, pixels
 LIVE_LEASE = 60         # seconds of live screen a "watch live" buys; Home Assistant renews it
-# Where Batocera's Wayland compositor listens, for grim. The service does not
-# inherit the session's environment, so these are the defaults.
+# Where Batocera's Wayland compositor listens, for grim, and its audio server,
+# for a sentence. The service does not inherit the session's environment, so
+# these are the defaults.
 WAYLAND = {"WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": "/var/run"}
+SAY_MAX = 512 * 1024    # never play a bigger sentence
+# Plays the MP3 on its stdin on the audio server's default output. -f mp3:
+# only that decoder reads what the broker brings.
+SAY = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "mp3", "-i", "-",
+       "-f", "pulse", "ha-batocera"]
 # A shutdown does what EmulationStation's SHUTDOWN SYSTEM does (see
 # req_shutdown): it quits, saving the gamelists, then the system powers off.
 SHUTDOWN_IDLE_WAIT = 10  # seconds for EmulationStation to be idle after the game
@@ -857,6 +864,7 @@ class Daemon:
         self.screen_error = None  # the last screenshot failure, logged once
         self.live_until = 0.0  # live frames until then: someone watches
         self.live_sent = None  # hash of the last live frame sent
+        self.saying = None    # the sentence being played: (ffmpeg, its stderr)
         self.game = None      # the session being played, or None
         self.locked = False   # retained by Home Assistant on <base>/lock
         self.stopping = False
@@ -1024,6 +1032,52 @@ class Daemon:
         if digest != self.live_sent:
             self.pub("live", jpeg, retain=False)
             self.live_sent = digest
+
+    # --- the voice ----------------------------------------------------------
+
+    def say(self, payload):
+        """Play the sentence Home Assistant made, {"audio": base64 of an MP3},
+        on the box's audio output, in place of one still playing. ffmpeg
+        plays it by itself: nothing here waits for it."""
+        try:
+            audio = base64.b64decode(json.loads(payload)["audio"], validate=True)
+        except (ValueError, KeyError, TypeError):
+            log.warning("say: not a sentence: %.80r", payload)
+            return
+        if not audio or len(audio) > SAY_MAX:
+            log.warning("say: a sentence of %d bytes dropped", len(audio))
+            return
+        if self.saying:
+            player, errors = self.saying
+            player.kill()
+            player.wait()
+            errors.close()
+            self.saying = None
+        errors = tempfile.TemporaryFile()
+        try:
+            with tempfile.TemporaryFile() as mp3:  # unnamed: gone with ffmpeg
+                mp3.write(audio)
+                mp3.seek(0)
+                player = subprocess.Popen(SAY, stdin=mp3, stdout=subprocess.DEVNULL,
+                                          stderr=errors, env={**WAYLAND, **self.env})
+        except OSError as err:
+            errors.close()
+            log.warning("say: %s", err)
+            return
+        log.info("saying %d bytes", len(audio))
+        self.saying = (player, errors)
+
+    def said(self):
+        """Once the sentence's player is done: a failed one says why."""
+        if not self.saying or (rc := self.saying[0].poll()) is None:
+            return
+        errors = self.saying[1]
+        self.saying = None
+        errors.seek(0)
+        text = errors.read().decode(errors="replace").strip()
+        errors.close()
+        if rc:
+            log.warning("say: ffmpeg: rc %d %s", rc, text)
 
     # --- requests -----------------------------------------------------------
 
@@ -1513,6 +1567,8 @@ class Daemon:
             self.on_request(payload)
         elif leaf == "watch":
             self.watch(payload)
+        elif leaf == "say":
+            self.say(payload)
         elif leaf == "catalog/index":
             if self.index_sent is None and payload:  # left by an earlier run
                 try:
@@ -1535,6 +1591,7 @@ class Daemon:
         if self.game and not self.launcher_alive():
             log.info("launcher %d is gone", self.game["pid"])
             self.end()
+        self.said()
 
     # --- main loop --------------------------------------------------------
 
@@ -1546,7 +1603,7 @@ class Daemon:
              "--will-qos", "1", "--will-retain",
              "-t", f"{self.base}/cmd", "-t", f"{self.base}/lock", "-t", avail,
              "-t", f"{self.base}/req", "-t", f"{self.base}/watch",
-             "-t", f"{self.base}/catalog/index"],
+             "-t", f"{self.base}/say", "-t", f"{self.base}/catalog/index"],
             stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, env=self.env)
 
     def boot(self):
