@@ -55,8 +55,9 @@ flowchart LR
 - What the box says, the warning before a stop and the stop, is a sentence
   Home Assistant has the text-to-speech engine of its options make as an
   MP3, and publishes on `say` after `lock` and `cmd`. The daemon gives it to
-  `ffmpeg` on stdin, which plays it on the box's audio server (PipeWire's
-  PulseAudio: `-f pulse`), over the game's sound, while the daemon goes on;
+  `ffmpeg` on stdin, which plays it on ALSA's default output, the box's
+  audio server, over the game's sound, while the daemon goes on (not
+  `-f pulse`: that output quits before the server has played the end);
   a new sentence ends the one still playing. Home Assistant drops what an
   engine takes more than 30 seconds to make.
 - A launch quits the running game first, then asks EmulationStation to launch

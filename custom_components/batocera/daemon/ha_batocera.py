@@ -88,10 +88,12 @@ LIVE_LEASE = 60         # seconds of live screen a "watch live" buys; Home Assis
 # these are the defaults.
 WAYLAND = {"WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": "/var/run"}
 SAY_MAX = 512 * 1024    # never play a bigger sentence
-# Plays the MP3 on its stdin on the audio server's default output. -f mp3:
-# only that decoder reads what the broker brings.
+# Plays the MP3 on its stdin on the default output. -f mp3: only that decoder
+# reads what the broker brings. ALSA, not -f pulse: ffmpeg's pulse output does
+# not wait for the server to play what it holds, and the end of a sentence was
+# lost; its ALSA output drains, and ALSA's default is the audio server.
 SAY = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "mp3", "-i", "-",
-       "-f", "pulse", "ha-batocera"]
+       "-f", "alsa", "default"]
 # A shutdown does what EmulationStation's SHUTDOWN SYSTEM does (see
 # req_shutdown): it quits, saving the gamelists, then the system powers off.
 SHUTDOWN_IDLE_WAIT = 10  # seconds for EmulationStation to be idle after the game

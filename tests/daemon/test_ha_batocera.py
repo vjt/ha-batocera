@@ -516,7 +516,7 @@ class SayTest(unittest.TestCase):
             self.say(b"ID3 an mp3")
         [player] = self.players.started
         self.assertEqual(player.cmd, ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "mp3",
-                                      "-i", "-", "-f", "pulse", "ha-batocera"])
+                                      "-i", "-", "-f", "alsa", "default"])
         self.assertEqual(player.audio, b"ID3 an mp3")
         # Batocera's audio server, and the rest of the environment.
         self.assertEqual(player.env["XDG_RUNTIME_DIR"], "/var/run")
