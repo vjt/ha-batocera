@@ -228,6 +228,11 @@ Assistant decides, the box obeys:
 When "allowed until" is earlier than "allowed from", the window spans
 midnight; when they are equal, there is no window.
 
+Two buttons give more play, and they too take an admin: "New play block"
+ends the break and starts the play in a row over from now, a running game
+included; "Reset playtime today" starts today's playtime over from now.
+The sessions stay in the statistics as they were.
+
 ### Said from the TV
 
 Pick a text-to-speech entity as "Voice" in the integration's options
@@ -286,6 +291,8 @@ For a box named "Arcade":
 | `number.arcade_warning` | minutes before a stop at which the warning comes, 5 by default, 0 = none |
 | `time.arcade_allowed_from`, `time.arcade_allowed_until` | the window in which games are allowed |
 | `switch.arcade_manual_lock` | locks the box until turned off |
+| `button.arcade_new_play_block` | ends the break: the play in a row counts from now |
+| `button.arcade_reset_playtime_today` | today's playtime counts from now |
 | `binary_sensor.arcade_locked` | on while games are not allowed; attributes `reason`: `manual`, `window`, `limit` or `break`, and `until`: when they are allowed again |
 
 The entities that mirror the box become unavailable when it is unreachable,
