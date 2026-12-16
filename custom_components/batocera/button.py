@@ -1,4 +1,5 @@
-"""Buttons for a Batocera box: stop the game, shut the box down, power it on."""
+"""Buttons for a Batocera box: stop the game, shut the box down, power it on,
+and give a new block of play or a new day of it."""
 
 from __future__ import annotations
 
@@ -32,6 +33,8 @@ async def async_setup_entry(
             StopButton(box, "stop", "Stop game"),
             ShutdownButton(box, "shutdown", "Shut down"),
             PowerOnButton(box, "power_on", "Power on"),
+            NewBlockButton(box, "new_block", "New play block"),
+            ResetPlaytimeButton(box, "reset_playtime", "Reset playtime today"),
         ]
     )
 
@@ -91,3 +94,23 @@ class PowerOnButton(BatoceraEntity, ButtonEntity):
                 translation_key="wake_failed",
                 translation_placeholders={"name": self.box.name, "reason": str(err)},
             ) from err
+
+
+class NewBlockButton(BatoceraEntity, ButtonEntity):
+    """Ends the break, if any: the play in a row starts over from now."""
+
+    _attr_icon = "mdi:timer-refresh"
+
+    async def async_press(self) -> None:
+        await self.box.async_check_admin(self._context)
+        self.box.new_block()
+
+
+class ResetPlaytimeButton(BatoceraEntity, ButtonEntity):
+    """Today's playtime starts over from now, against the daily limit."""
+
+    _attr_icon = "mdi:calendar-refresh"
+
+    async def async_press(self) -> None:
+        await self.box.async_check_admin(self._context)
+        self.box.reset_playtime()

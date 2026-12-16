@@ -344,6 +344,8 @@ class Box:
         # without games: off unless both are set.
         self.play_block = 0
         self.play_break = 0
+        # Play before it counts for no block: a new one was given by hand.
+        self.block_from: datetime | None = None
         # Minutes before a stop at which the warning comes; 0 means none.
         self.warn_before = 5
 
@@ -389,6 +391,8 @@ class Box:
                 setattr(self, key, data.get(key, getattr(self, key)))  # older stores have none
             if data.get("warned"):
                 self._warned = dt_util.parse_datetime(data["warned"])
+            if data.get("block_from"):
+                self.block_from = dt_util.parse_datetime(data["block_from"])
             self.day = date.fromisoformat(data["day"])
             self.played = data["played"]
             if data.get("counted_until"):
@@ -766,6 +770,21 @@ class Box:
         self._save()
         self._update()
 
+    def new_block(self) -> None:
+        """A new block of play from now: the play before it counts for no
+        block, and the break it earned is over."""
+        self.block_from, self._warned = dt_util.now(), None
+        self._save()
+        self._update()
+
+    def reset_playtime(self) -> None:
+        """Today's playtime from zero: the play before now counts for no
+        daily limit."""
+        self._roll_day()
+        self.played, self.counted_until, self._warned = 0.0, dt_util.now(), None
+        self._save()
+        self._update()
+
     def _window_left(self, now: datetime) -> float | None:
         """Seconds until the allowed window closes, 0 outside it, None if unset."""
         start, end = self.allowed_from, self.allowed_until
@@ -792,8 +811,11 @@ class Box:
         """The play in a row and its break; None while that rule is off."""
         if not (self.play_block and self.play_break):
             return None
+        sessions = self.played_sessions(now)
+        if since := self.block_from:
+            sessions = [replace(s, start=max(s.start, since)) for s in sessions if s.end > since]
         return play_block(
-            self.played_sessions(now),
+            sessions,
             timedelta(minutes=self.play_block),
             timedelta(minutes=self.play_break),
             now,
@@ -941,6 +963,7 @@ class Box:
             "play_break": self.play_break,
             "warn_before": self.warn_before,
             "warned": self._warned.isoformat() if self._warned else None,
+            "block_from": self.block_from.isoformat() if self.block_from else None,
             "day": self.day.isoformat(),
             "played": self.played,
             "counted_until": self.counted_until.isoformat() if self.counted_until else None,
