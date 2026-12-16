@@ -42,6 +42,8 @@ ROLES = {
     "screen": ("image", "screen"),
     "shutdown": ("button", "shutdown"),
     "power_on": ("button", "power_on"),
+    "new_block": ("button", "new_block"),
+    "reset_playtime": ("button", "reset_playtime"),
 }
 
 
