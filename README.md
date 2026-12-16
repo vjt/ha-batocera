@@ -231,7 +231,8 @@ midnight; when they are equal, there is no window.
 Two buttons give more play, and they too take an admin: "New play block"
 ends the break and starts the play in a row over from now, a running game
 included; "Reset playtime today" starts today's playtime over from now.
-The sessions stay in the statistics as they were.
+The sessions stay in the statistics as they were. The page shows both to
+admins only, at its top: NEW BLOCK and RESET TODAY.
 
 ### Said from the TV
 
