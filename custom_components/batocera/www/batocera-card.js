@@ -7,7 +7,8 @@
 //   entry_id: <the box's config entry>
 //   entities: {player: media_player.arcade, locked: binary_sensor.arcade_locked,
 //              started: sensor.arcade_session_start, shutdown: button.arcade_shut_down,
-//              power_on: button.arcade_power_on, ...}
+//              power_on: button.arcade_power_on, new_block: button.arcade_new_play_block,
+//              reset_playtime: button.arcade_reset_playtime_today, ...}
 // What it shows comes from those entities; what it does goes through the
 // media player's services and the power buttons, which check the user's
 // rights and the limits again. Missing roles are simply not shown.
@@ -28,6 +29,10 @@ const STRINGS = {
   shutDown: "⏻ SHUT DOWN",
   shutDownSure: "⏻ SURE?",
   goingOff: "⏻ BYE…",
+  newBlock: "↻ NEW BLOCK",
+  newBlockTitle: "End the break: the play in a row counts from now",
+  resetToday: "↻ RESET TODAY",
+  resetTodayTitle: "Today's playtime counts from now",
   powerOn: "⏻ POWER ON",
   waking: "⏻ WAKING…",
   offline: "OFFLINE",
@@ -697,6 +702,8 @@ class BatoceraCard extends HTMLElement {
           <div class="ctl">
             <button class="pause" type="button"></button>
             <button class="kill" type="button"></button>
+            <button class="block" type="button" title="${STRINGS.newBlockTitle}">${STRINGS.newBlock}</button>
+            <button class="today" type="button" title="${STRINGS.resetTodayTitle}">${STRINGS.resetToday}</button>
             <button class="power" type="button"></button>
           </div>
         </header>
@@ -748,7 +755,7 @@ class BatoceraCard extends HTMLElement {
       wrap: $(".wrap"), cover: $(".cover"), img: $(".cover img"), title: $(".title"), sub: $(".sub"),
       shot: $(".shot"), shotImg: $(".shot img"), zoom: $(".zoom"), zoomImg: $(".zoom img"),
       clock: $(".clock"), label: $(".clock .label"), left: $(".clock .left"), ctl: $(".ctl"),
-      pause: $(".pause"), kill: $(".kill"), power: $(".power"), banner: $(".banner"), big: $(".banner .big"),
+      pause: $(".pause"), kill: $(".kill"), block: $(".block"), today: $(".today"), power: $(".power"), banner: $(".banner"), big: $(".banner .big"),
       note: $(".banner .note"), back: $(".back"), where: $(".where"), wt: $(".where .wt"), count: $(".where .count"), tabs: $(".tabs"),
       filters: $(".filters"), reset: $(".filters .reset"),
       search: $(".search"), status: $(".status"), statusBig: $(".status .big"),
@@ -761,6 +768,8 @@ class BatoceraCard extends HTMLElement {
     this.$.pause.addEventListener("click", () => this._pause());
     this.$.kill.addEventListener("click", () => this._kill());
     this.$.power.addEventListener("click", () => this._power());
+    this.$.block.addEventListener("click", () => this._press("new_block"));
+    this.$.today.addEventListener("click", () => this._press("reset_playtime"));
     this.$.back.addEventListener("click", () => this._back());
     this.$.tabs.addEventListener("click", (e) => {
       const tab = e.target.closest("button");
@@ -1810,6 +1819,13 @@ class BatoceraCard extends HTMLElement {
       .catch(() => this._powered(true));
   }
 
+  // More play, at once: the lock and the time left follow from the box.
+  _press(role) {
+    // The frontend shows a refusal itself.
+    Promise.resolve(this._hass.callService("button", "press", { entity_id: this._config.entities[role] }))
+      .catch(() => {});
+  }
+
   _powered(render = false) {
     this._powering = undefined;
     clearTimeout(this._powerTimer);
@@ -1879,7 +1895,8 @@ class BatoceraCard extends HTMLElement {
     // Controls only for those who may use them: pause and kill while a game
     // runs; power while there is a button for it, to shut the box down while
     // it is on or to wake it while it is off (Home Assistant offers one at a
-    // time, and Power on only once it knows how to wake the box).
+    // time, and Power on only once it knows how to wake the box); a new play
+    // block and a new day of it for admins, who set the limits.
     const control = !!this._control && playing;
     const usable = (role) => {
       const button = this._state(role);
@@ -1889,7 +1906,12 @@ class BatoceraCard extends HTMLElement {
     let power = "";
     if (this._control) power = (online ? usable("shutdown") && "off" : usable("power_on") && "on") || "";
     this._powerKind = power;
-    this.$.ctl.classList.toggle("hidden", !control && !power);
+    const admin = !!(this._hass.user && this._hass.user.is_admin);
+    const block = admin && usable("new_block");
+    const today = admin && usable("reset_playtime");
+    this.$.ctl.classList.toggle("hidden", !control && !power && !block && !today);
+    this.$.block.classList.toggle("hidden", !block);
+    this.$.today.classList.toggle("hidden", !today);
     this.$.pause.classList.toggle("hidden", !control);
     this.$.kill.classList.toggle("hidden", !control);
     const pause = this.$.pause;

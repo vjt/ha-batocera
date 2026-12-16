@@ -16,6 +16,7 @@ const ENTITIES = {
   playtime: "sensor.arcade_playtime_today", started: "sensor.arcade_session_start",
   limit: "number.arcade_daily_limit", manual: "switch.arcade_manual_lock",
   screen: "image.arcade_screen", shutdown: "button.arcade_shut_down", power_on: "button.arcade_power_on",
+  new_block: "button.arcade_new_play_block", reset_playtime: "button.arcade_reset_playtime_today",
 };
 const s = (state, attributes = {}) => ({ state, attributes, last_changed: new Date().toISOString() });
 
@@ -93,7 +94,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const windows = [];
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
-async function mount(states = idleStates(), { control = true, ws = {}, folders = FOLDERS, fetch } = {}) {
+async function mount(states = idleStates(), { control = true, admin = false, ws = {}, folders = FOLDERS, fetch } = {}) {
   const dom = new JSDOM("<!doctype html><body></body>", { runScripts: "outside-only", url: "https://ha.example/batocera" });
   const { window } = dom;
   windows.push(window);
@@ -112,6 +113,7 @@ async function mount(states = idleStates(), { control = true, ws = {}, folders =
   let answer = () => Promise.resolve();  // what the services answer
   const hass = () => ({
     states: { ...current },
+    user: { is_admin: admin },
     locale: { language: "en" },
     callService: (d, sv, data) => { calls.push([d, sv, data]); return answer(); },
     callWS: (msg) => {
@@ -406,6 +408,32 @@ test("power: a refused press gives the button back", async () => {
   await flush();
   assert.equal(t.text(".power"), "⏻ POWER ON");
   assert.ok(!t.$(".power").disabled);
+});
+
+test("more play: a new block and a new day, for admins only", async () => {
+  const resets = {
+    "button.arcade_new_play_block": s("unknown"),
+    "button.arcade_reset_playtime_today": s("unknown"),
+  };
+  const locked = { "binary_sensor.arcade_locked": s("on", { reason: "break" }), ...resets };
+  const t = await mount(idleStates(locked), { admin: true });
+  assert.ok(t.shown(".ctl") && t.shown(".block") && t.shown(".today"));
+  assert.ok(!t.shown(".pause") && !t.shown(".kill"));
+  assert.equal(t.text(".block"), "↻ NEW BLOCK");
+  assert.equal(t.text(".today"), "↻ RESET TODAY");
+  t.$(".block").click();
+  t.$(".today").click();
+  await flush();
+  assert.deepEqual(t.sent(), [
+    ["button", "press", { entity_id: "button.arcade_new_play_block" }],
+    ["button", "press", { entity_id: "button.arcade_reset_playtime_today" }],
+  ]);
+  await t.set(playingStates({}, resets));  // next to pause and kill
+  assert.ok(t.shown(".pause") && t.shown(".kill") && t.shown(".block") && t.shown(".today"));
+  await t.set(idleStates({ ...locked, "button.arcade_reset_playtime_today": s("unavailable") }));
+  assert.ok(t.shown(".block") && !t.shown(".today"));
+  const player = await mount(idleStates(locked));  // may play, sets no limits
+  assert.ok(!player.shown(".ctl") && !player.shown(".block") && !player.shown(".today"));
 });
 
 // --- browsing ---------------------------------------------------------
