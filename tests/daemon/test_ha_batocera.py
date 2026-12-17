@@ -7,6 +7,7 @@ import base64
 import gzip
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -17,6 +18,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -2251,6 +2253,204 @@ class DaemonTest(TempDirTest):
         self.d.stopping = True
         self.d.on_mqtt("batocera/test/availability offline")
         self.assertEqual(self.run.calls, [])
+
+
+class Together(FfmpegRecorder):
+    """ffmpeg, but none is done before n of them run at once."""
+
+    def __init__(self, n):
+        super().__init__()
+        self.all = threading.Barrier(n, timeout=5)
+
+    def __call__(self, cmd, input=None, **kwargs):
+        if "ffmpeg" in cmd[:4]:
+            self.all.wait()
+        return super().__call__(cmd, input, **kwargs)
+
+
+class FakeSub:
+    """mosquitto_sub as serve() sees it: it prints what the test says."""
+
+    def __init__(self):
+        out, self.fd = os.pipe()
+        self.stdout = os.fdopen(out, "rb", buffering=0)
+        self.gone = False
+
+    def say(self, leaf, payload):
+        os.write(self.fd, f"batocera/test/{leaf} {payload}\n".encode())
+
+    def terminate(self):
+        if not self.gone:
+            self.gone = True
+            os.close(self.fd)
+
+    def wait(self):
+        return 0
+
+
+class Stop(Exception):
+    """Ends serve() in a test."""
+
+
+class ServeTest(TempDirTest):
+    """The loop and the threads around it: serve() for real, mosquitto_sub
+    and the commands faked."""
+
+    SONIC = hb.game_id("/userdata/roms/megadrive/Sonic.zip")
+
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeEs()
+        self.addCleanup(self.fake.close)
+        self.fake.media["/systems/megadrive/games/a0/media/thumbnail"] = b"PNG"
+        self.run = FfmpegRecorder()
+        self.clock = Clock()
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
+                           es=hb.EsApi(self.fake.url), settings=dict, screen_every=0)
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.refresh_catalog()
+        self.subs = []
+        self.d.spawn_sub = self.spawn_sub
+        self.error = None
+        self.thread = None
+
+    def spawn_sub(self):
+        self.subs.append(FakeSub())
+        return self.subs[-1]
+
+    def serve(self):
+        def target():
+            try:
+                self.d.serve(self.tmp / "events.fifo")
+            except BaseException as err:  # what ended it
+                self.error = err
+        self.thread = threading.Thread(target=target)
+        self.thread.start()
+        self.addCleanup(self.stop)
+        self.until(lambda: self.subs)
+        return self.subs[0]
+
+    def stop(self):
+        self.d.inbox.put((None, Stop()))
+        self.thread.join(10)
+        self.assertFalse(self.thread.is_alive())
+
+    def until(self, what, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not what():
+            if time.monotonic() > deadline or self.error:
+                self.fail(f"timed out, or ended: {self.error!r}; ran {self.run.calls}")
+            time.sleep(0.01)
+
+    def cover(self, sub, n):
+        sub.say("req", json.dumps({"id": f"{n:08x}", "op": "cover", "game": self.SONIC}))
+
+    def answers(self):
+        return {t.rsplit("/", 1)[1]: json.loads(p) for t, p in self.run.published() if "/resp/" in t}
+
+    def test_covers_do_not_wait_for_each_other(self):
+        self.d.run = self.run = Together(4)
+        sub = self.serve()
+        for n in range(4):
+            self.cover(sub, n)
+        # Each ffmpeg waits for the three others: one after the other, none would end.
+        self.until(lambda: len(self.answers()) == 4)
+        self.assertEqual({a["ok"] for a in self.answers().values()}, {True})
+
+    def test_what_only_reads_does_not_wait_for_the_loop(self):
+        busy, free = threading.Event(), threading.Event()
+        self.d.stop = lambda: (busy.set(), free.wait(10))  # a game that takes long to quit
+        sub = self.serve()
+        with self.assertLogs(hb.log, "INFO"):
+            sub.say("cmd", "stop")
+            self.assertTrue(busy.wait(10))
+            sub.say("lock", "ON")
+            self.cover(sub, 1)
+            sub.say("req", json.dumps({"id": "00000002", "op": "info", "game": self.SONIC}))
+            sub.say("req", json.dumps({"id": "00000003", "op": "search", "query": "robotnik"}))
+            sub.say("req", json.dumps({"id": "00000004", "op": "refresh"}))
+            self.until(lambda: len(self.answers()) == 3)
+            answers = self.answers()
+            self.assertEqual(base64.b64decode(answers["00000001"]["jpeg"]), b"\xff\xd8fake")
+            self.assertEqual(answers["00000002"]["developer"], "Sonic Team")
+            self.assertEqual(answers["00000003"]["games"], [self.SONIC])
+            # The loop is still at the stop: what changes the box waits for it.
+            self.assertFalse(self.d.locked)
+            free.set()
+            self.until(lambda: "00000004" in self.answers())
+        self.assertTrue(self.d.locked)
+
+    def test_the_rest_goes_to_the_loop_in_order(self):
+        out, feed = os.pipe()
+        said = ["batocera/test/lock ON",
+                "batocera/test/req " + json.dumps({"id": "00000001", "op": "launch", "game": "x"}),
+                "batocera/test/req " + json.dumps({"id": "00000002", "op": "cover",
+                                                   "game": self.SONIC}),
+                "batocera/test/req not json",
+                "batocera/test/req " + json.dumps({"id": "00000003", "op": "cover",
+                                                   "pad": "x" * hb.REQ_MAX}),
+                "batocera/test/req [\"cover\"]",
+                "batocera/other/req " + json.dumps({"id": "00000004", "op": "cover"}),
+                "batocera/test/cmd stop"]
+        os.write(feed, ("\n".join(said) + "\nbatocera/test/lock O").encode())
+        os.close(feed)  # mosquitto_sub gone, in the middle of a line
+        with ThreadPoolExecutor() as pool, os.fdopen(out, "rb", buffering=0) as pipe:
+            self.d.read_sub(pipe, pool)
+        told = []
+        while True:
+            try:
+                told.append(self.d.inbox.get_nowait())
+            except queue.Empty:
+                break
+        # All but the cover; what cannot be told is the loop's to drop; half
+        # a line is nothing; then the end.
+        self.assertEqual(told, [(self.d.on_mqtt, line) for line in said[:2] + said[3:]]
+                         + [(self.d.on_mqtt, None)])
+        self.assertEqual(list(self.answers()), ["00000002"])
+
+    def test_lines(self):
+        out, feed = os.pipe()
+        os.write(feed, b"one\n\ntw\xffo\r\nthr")
+        os.close(feed)
+        with os.fdopen(out, "rb", buffering=0) as pipe:
+            self.assertEqual(list(hb.lines(pipe)), ["one", "", "tw\ufffdo\r"])
+
+    def test_a_failure_on_a_thread_ends_the_daemon(self):
+        self.d.es.media = mock.Mock(side_effect=RuntimeError("a bug"))
+        sub = self.serve()
+        self.cover(sub, 1)
+        self.thread.join(10)
+        self.assertFalse(self.thread.is_alive())
+        self.assertEqual(repr(self.error), "RuntimeError('a bug')")
+        # As when the loop fails: the box is said to be off.
+        self.assertEqual(self.run.published()[-1], ("batocera/test/availability", "offline"))
+        self.thread = threading.Thread(target=lambda: None)  # nothing left to stop
+        self.thread.start()
+
+    def test_mosquitto_sub_gone_is_started_again(self):
+        first = self.serve()
+        # The clock moves: the catalog is due meanwhile, and says so too.
+        with self.assertLogs(hb.log, "INFO") as logs:
+            first.terminate()
+            self.until(lambda: logs.records)
+            self.assertIn("mosquitto_sub exited", logs.output[0])
+            self.clock.t += hb.SUB_RETRY - 1
+            self.d.inbox.put((self.d.on_mqtt, "batocera/test/watch off"))  # the loop goes round
+            self.until(lambda: self.d.inbox.empty())
+            self.assertEqual(len(self.subs), 1)
+            self.clock.t += 1
+            self.d.inbox.put((self.d.on_mqtt, "batocera/test/watch off"))
+            self.until(lambda: len(self.subs) == 2)
+            self.cover(self.subs[1], 1)
+            self.until(lambda: "00000001" in self.answers())
+
+    def test_hook_lines_reach_the_loop(self):
+        self.serve()
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            with open(self.tmp / "events.fifo", "wb", buffering=0) as fifo:
+                fifo.write(b"garbage\n")
+            self.until(lambda: logs.records)
+        self.assertIn("bad hook line: 'garbage'", logs.output[0])
 
 
 FAKE_PUB = """#!{python}

@@ -18,18 +18,20 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import re
-import selectors
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from stat import S_ISREG
@@ -54,6 +56,10 @@ COVER_MAX = 500 * 1024  # never publish a bigger cover
 THUMB_SIZE = 256        # catalog covers, pixels
 REQ_MAX = 4096          # bigger requests are dropped
 REQ_ID = re.compile(r"^[0-9a-f]{8,32}$")
+# The requests that only read what the daemon keeps: each is answered on a
+# thread of its own, waiting neither for another nor for the loop. The
+# others change what the box does: they stay in the loop, in order.
+READS = ("cover", "info", "search")
 # Bytes of UTF-8 an info answer keeps of each text; longer ones are cut.
 INFO_TEXT = {"desc": 2048, "developer": 256, "publisher": 256}
 # Measuring a game for an info answer: at most this much of an .m3u or .cue
@@ -884,6 +890,15 @@ def running_launcher():
     return None
 
 
+def lines(pipe):
+    """The complete lines a pipe brings, until its other end closes."""
+    rest = b""
+    while data := os.read(pipe.fileno(), 65536):
+        *found, rest = (rest + data).split(b"\n")
+        for line in found:
+            yield line.decode(errors="replace")
+
+
 def descendants(pid):
     """All descendants of pid, deepest last."""
     children = {}
@@ -931,6 +946,10 @@ class Daemon:
         self.locked = False   # retained by Home Assistant on <base>/lock
         self.stopping = False
         self.timers = {}      # name -> (when, function)
+        # For the loop, from the threads: (handler, line).
+        self.inbox = queue.SimpleQueue()
+        # The catalog and its games are replaced whole when read again,
+        # never changed: the requests' threads read them meanwhile.
         self.catalog = {}     # system name -> SystemCatalog, as last read
         self.catalog_read = False  # whether all of it was read once
         self.roms = {}        # game id -> Rom, from the catalog
@@ -1676,6 +1695,42 @@ class Daemon:
 
     # --- main loop --------------------------------------------------------
 
+    def guarded(self, work, *args):
+        """Run work on a thread. What it raises, the loop raises: the
+        daemon ends on a failure there as on one of its own."""
+        try:
+            work(*args)
+        except BaseException as err:
+            self.inbox.put((None, err))
+
+    def reads_only(self, payload):
+        """Whether a request only reads (READS). One that cannot be told
+        is the loop's, to drop."""
+        if len(payload.encode()) > REQ_MAX:
+            return False
+        try:
+            req = json.loads(payload)
+        except ValueError:
+            return False
+        return isinstance(req, dict) and req.get("op") in READS
+
+    def read_hook(self, fifo):
+        """A thread's work: the launch hook's lines, to the loop."""
+        for line in lines(fifo):
+            self.inbox.put((self.on_line, line))
+
+    def read_sub(self, pipe, pool):
+        """A thread's work: what mosquitto_sub prints. A request that only
+        reads goes to a thread of the pool; the rest to the loop, in
+        order, then None: mosquitto_sub is gone."""
+        for line in lines(pipe):
+            topic, _, payload = line.partition(" ")
+            if topic == f"{self.base}/req" and self.reads_only(payload):
+                pool.submit(self.guarded, self.on_request, payload)
+            else:
+                self.inbox.put((self.on_mqtt, line))
+        self.inbox.put((self.on_mqtt, None))
+
     def spawn_sub(self):
         avail = f"{self.base}/availability"
         return subprocess.Popen(
@@ -1703,30 +1758,32 @@ class Daemon:
             fifo.unlink()
         os.mkfifo(fifo, 0o600)
         # Read-write: the open never sees EOF and writers never block on it.
-        fifo_fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-        sel = selectors.DefaultSelector()
-        sel.register(fifo_fd, selectors.EVENT_READ, self.on_line)
-        bufs = {fifo_fd: b""}
+        hook = open(fifo, "r+b", buffering=0)
+        threading.Thread(target=self.guarded, args=(self.read_hook, hook), daemon=True).start()
+        # The pool's threads end with the daemon, once done with what they
+        # were asked.
+        pool = ThreadPoolExecutor(thread_name_prefix="request")
         sub, sub_at = None, 0.0
         self.boot()
         try:
             while True:
                 if sub is None and self.now() >= sub_at:
                     sub = self.spawn_sub()
-                    fd = sub.stdout.fileno()
-                    sel.register(fd, selectors.EVENT_READ, self.on_mqtt)
-                    bufs[fd] = b""
-                for key, _ in sel.select(self.timeout()):
-                    data = os.read(key.fd, 65536)
-                    if not data:  # only mosquitto_sub can hit EOF
-                        sel.unregister(key.fd)
+                    threading.Thread(target=self.guarded, args=(self.read_sub, sub.stdout, pool),
+                                     daemon=True).start()
+                try:
+                    handler, line = self.inbox.get(timeout=self.timeout())
+                except queue.Empty:
+                    pass
+                else:
+                    if isinstance(line, BaseException):  # a thread failed
+                        raise line
+                    if line is None:  # only mosquitto_sub ends
                         log.warning("mosquitto_sub exited (rc %s), retrying in %ds",
                                     sub.wait(), SUB_RETRY)
                         sub, sub_at = None, self.now() + SUB_RETRY
-                        continue
-                    *lines, bufs[key.fd] = (bufs[key.fd] + data).split(b"\n")
-                    for line in lines:
-                        key.data(line.decode(errors="replace"))
+                    else:
+                        handler(line)
                 self.run_timers()
                 self.tick()
         finally:
