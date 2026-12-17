@@ -1,5 +1,5 @@
 """Buttons for a Batocera box: stop the game, shut the box down, power it on,
-and give a new block of play or a new day of it."""
+start a break, and give a new block of play or a new day of it."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ async def async_setup_entry(
             StopButton(box, "stop", "Stop game"),
             ShutdownButton(box, "shutdown", "Shut down"),
             PowerOnButton(box, "power_on", "Power on"),
+            StartBreakButton(box, "start_break", "Start break"),
             NewBlockButton(box, "new_block", "New play block"),
             ResetPlaytimeButton(box, "reset_playtime", "Reset playtime today"),
         ]
@@ -96,8 +97,24 @@ class PowerOnButton(BatoceraEntity, ButtonEntity):
             ) from err
 
 
+class StartBreakButton(BatoceraEntity, ButtonEntity):
+    """A break from now, as long as the Break number says: unavailable while
+    that is 0."""
+
+    _attr_icon = "mdi:timer-pause"
+
+    @property
+    def available(self) -> bool:
+        return self.box.play_break > 0
+
+    async def async_press(self) -> None:
+        await self.box.async_check_admin(self._context)
+        self.box.start_break()
+
+
 class NewBlockButton(BatoceraEntity, ButtonEntity):
-    """Ends the break, if any: the play in a row starts over from now."""
+    """Ends the break, if any, earned or started by hand: the play in a row
+    starts over from now."""
 
     _attr_icon = "mdi:timer-refresh"
 
