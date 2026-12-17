@@ -43,6 +43,16 @@ flowchart LR
 - The state is published as retained MQTT messages. A persistent
   `mosquitto_sub` receives commands and holds the MQTT will that marks the box
   offline if the daemon or the network goes away.
+- One loop does what changes the box, in order: the hook's events, the
+  commands, the catalog, the screenshots, and every retained message. A
+  thread reads `mosquitto_sub` and another the hook's FIFO; each hands its
+  lines to the loop through a queue. The requests that only read what the
+  daemon keeps (`cover`, `info`, `search`) never reach the loop: each is
+  answered on a thread of a pool, so a cover waits neither for the covers
+  asked with it nor for a catalog read, a screenshot or a game being quit.
+  The loop replaces the catalog whole when it reads it again: a request
+  sees the one before or the one after. A failure on a thread ends the
+  daemon, as one in the loop does.
 - Broker host, port and credentials live in mosquitto client config files
   (mode 600), never on a command line where `ps` would show them.
 - `stop` runs `batocera-es-swissknife --emukill`; if the launcher is still
@@ -250,11 +260,22 @@ EmulationStation is in Kid mode, only the games marked as kid games.
 
 ```json
 [{"name": "megadrive", "fullname": "Sega Mega Drive", "manufacturer": "Sega",
-  "year": 1988, "count": 2, "hash": "3f2a9c0e1b7d"}]
+  "year": 1988, "count": 2, "hash": "3f2a9c0e1b7d",
+  "folders": {"Platform": "5c0a9e3b71d2"}}]
 ```
 
 `hash` changes when the system's games do: a system is published again only
-then. `catalog/system/<name>` holds, gzip-compressed, one row per game:
+then. `folders`, left out when empty, gives the id of the picture of each
+folder that has one, among the folders the rows name and those above them.
+EmulationStation's web API lists games only, so the daemon reads the
+`<folder>` entries of the `gamelist.xml` in the system's ROM folder: the
+`thumbnail`, else the `image`, as for a game's cover. The id is the first 12
+hex digits of the MD5 of the picture's path, size and time of change: a
+picture made anew has another, the index is published again and the games
+are not. The file's path stays on the box. Older daemons leave `folders`
+out, and their folders show no picture.
+
+`catalog/system/<name>` holds, gzip-compressed, one row per game:
 
 ```json
 [["9b1c4e0d2a37", "Sonic the Hedgehog", 1991, "Platform", "1", 3, 12, "20261102T183000", "Platform", 0.75, 4321],
@@ -306,7 +327,12 @@ The catalog is published when the daemon starts (and again until
 EmulationStation answers), after each game (that system only), every 30
 minutes while no game runs, and on request. Systems that disappear are
 cleared. Covers for it are sent on request, downscaled to 256 pixels at the
-lowest CPU priority, and kept by Home Assistant for a week.
+lowest CPU priority, and kept by Home Assistant for a week. So are the
+folders' pictures: the media browser gives a folder with one a thumbnail,
+and Home Assistant keeps it by the picture's id, which is also in the
+thumbnail's URL (`media_image_id`), as a system's logo is. A picture the box
+made anew is therefore asked of the box again, by Home Assistant and by the
+page, at the next reading of the catalog.
 
 The page's launch dialog says what the game is. `batocera/games` with
 `game` (a game id) answers for that game only; each game's facts there are
@@ -349,7 +375,7 @@ bigger than 4 KB, or without a valid id, are dropped.
 
 | `op` | Other fields | Answer when it works |
 |------|--------------|----------------------|
-| `cover` | `system`, `game` (an id from the catalog) | `jpeg`: the cover, base64, at most 256 px a side |
+| `cover` | `system`, `game` (an id from the catalog); or `system`, `folder` (a folder the index gives a picture for) | `jpeg`: the game's cover, or the folder's picture, base64, at most 256 px a side. `no_cover` for a folder without a picture, or not in the catalog |
 | `info` | `system`, `game` | `desc`, `developer`, `publisher` (text; the description cut at 2 KB, the others at 256 bytes) and `gametime` (seconds played in all), from EmulationStation's `/systems/<system>/games/<id>`, one game at a time; and `size`, the bytes the game takes, measured then: a file's size; an `.m3u` with every disc it lists (and the tracks of a `.cue` among them), a `.cue` with every `FILE` it names, each relative to the list's folder; a folder, every file under it, symlinks not followed. Each file counted once; one missing or unreadable is left out. A folder of more than 50000 files and folders is not measured, and at most 64 KB of a list is read. Each field left out when empty |
 | `launch` | `system`, `game` | nothing more, once EmulationStation was asked to launch it |
 | `pause` | `paused`: `true` or `false` | `paused`: what the daemon believes now |
@@ -362,10 +388,16 @@ Answers are `{"id": ..., "ok": true, ...}` or `{"id": ..., "ok": false,
 `no_cover`, `locked`, `busy`, `not_playing`, `not_pausable`,
 `es_unreachable`, `shutting_down` or `failed`.
 
+`cover`, `info` and `search` only read what the daemon keeps, and are
+answered side by side, each on a thread of its own (see How it works):
+Home Assistant asks for 4 covers at a time, and the box works on the 4 at
+once. The others are answered by the loop, one after the other.
+
 The box launches only games from its own catalog: a request names a game by
-its id, never by a path. It refuses to launch while the lock is on. A launch
-first quits the running game, as `stop` does, and waits for EmulationStation
-to be idle again.
+its id, never by a path, and a folder by its name in the catalog, whose
+picture is the file the catalog read. It refuses to launch while the lock
+is on. A launch first quits the running game, as `stop` does, and waits for
+EmulationStation to be idle again.
 
 Pause sends the emulator its pause hotkey through Batocera's `hotkeygen`.
 The hotkey toggles, and the emulator says nothing back: `paused` is the
