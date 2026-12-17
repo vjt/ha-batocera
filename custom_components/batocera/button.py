@@ -34,7 +34,7 @@ async def async_setup_entry(
             ShutdownButton(box, "shutdown", "Shut down"),
             PowerOnButton(box, "power_on", "Power on"),
             StartBreakButton(box, "start_break", "Start break"),
-            NewBlockButton(box, "new_block", "New play block"),
+            NewBlockButton(box, "new_block", "End break"),
             ResetPlaytimeButton(box, "reset_playtime", "Reset playtime today"),
         ]
     )
@@ -99,7 +99,7 @@ class PowerOnButton(BatoceraEntity, ButtonEntity):
 
 class StartBreakButton(BatoceraEntity, ButtonEntity):
     """A break from now, as long as the Break number says; while that is 0,
-    one with no end, until a new play block."""
+    one with no end, until End break."""
 
     _attr_icon = "mdi:timer-pause"
 
@@ -109,8 +109,9 @@ class StartBreakButton(BatoceraEntity, ButtonEntity):
 
 
 class NewBlockButton(BatoceraEntity, ButtonEntity):
-    """Ends the break, if any, earned or started by hand: the play in a row
-    starts over from now."""
+    """End break: ends the break, if any, earned or started by hand, and the
+    play in a row starts over from now (the key of before, new_block, keeps
+    the entity id)."""
 
     _attr_icon = "mdi:timer-refresh"
 

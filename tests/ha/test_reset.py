@@ -4,13 +4,14 @@ import pytest
 
 from homeassistant.core import Context
 from homeassistant.exceptions import Unauthorized
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import async_capture_events
 
 from conftest import NOW
 from test_break import LOCK_OFF, at, left, lock, played, rule, stored
 from test_entities import advance, call, end, fire, play, playtime, published
 
-NEW_BLOCK = "button.arcade_new_play_block"
+NEW_BLOCK = "button.arcade_end_break"
 RESET_PLAYTIME = "button.arcade_reset_playtime_today"
 
 
@@ -36,6 +37,20 @@ async def test_only_admins_reset(hass, mqtt_mock, setup, hass_admin_user, kid):
     assert playtime(hass) == 0
     await press(hass, NEW_BLOCK, hass_admin_user)
     assert lock(hass) == (False, None, None)
+
+
+async def test_the_old_name_keeps_its_entity_id(hass, mqtt_mock, entry, freezer):
+    """New play block is End break now: a box set up before keeps its id."""
+    er.async_get(hass).async_get_or_create(
+        "button", "batocera", f"{entry.entry_id}_new_block",
+        config_entry=entry, suggested_object_id="arcade_new_play_block",
+    )
+    freezer.move_to(NOW)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    state = hass.states.get("button.arcade_new_play_block")
+    assert state.attributes["friendly_name"] == "Arcade End break"
+    assert hass.states.get(NEW_BLOCK) is None
 
 
 async def test_a_new_block_ends_the_break(hass, mqtt_mock, setup):
