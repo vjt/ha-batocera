@@ -711,6 +711,52 @@ test("systems show their logo, folders a folder tile", async () => {
   assert.ok(!t.shown(".back"));
 });
 
+test("a folder with a picture shows it, as a cover; its sign without one, or until it comes", async () => {
+  // Home Assistant names the picture in media_image_id, as a logo.
+  const pic = (name, id, token = "t1") =>
+    `/api/media_player_proxy/media_player.arcade/browse_media/game/dir:mame:${name}?token=${token}&media_image_id=${id}`;
+  const system = (fighter) => folder("system:mame", "MAME", [
+    { ...folder("dir:mame:Fighter", "Fighter"), thumbnail: fighter },
+    { ...folder("dir:mame:Broken", "Broken"), thumbnail: pic("Broken", "1a2b3c") },  // the box cannot send it
+    folder("dir:mame:Shooter", "Shooter"), GALAXIAN,
+  ]);
+  const folders = { ...MAME, "system:mame": system(pic("Fighter", "aaa")) };
+  const t = await mount(idleStates(), { folders });
+  await t.open("MAME");
+  await flush();
+  const tile = (title) => t.$$(".grid .tile").find((n) => n.querySelector(".tn").textContent === title);
+  const fighter = () => t.fetched.filter((u) => u.includes("dir:mame:Fighter"));
+  assert.deepEqual(fighter(), [pic("Fighter", "aaa")], "fetched with the user's auth");
+  assert.ok(tile("Fighter").classList.contains("dir") && tile("Fighter").classList.contains("pic"));
+  assert.ok(tile("Fighter").querySelector(".art").classList.contains("loaded"));
+  assert.match(tile("Fighter").querySelector(".art img").src, /^blob:cover-/);
+  assert.equal(tile("Fighter").querySelector(".art .sign").textContent, "▤");
+  // No picture came: the sign stays, and no NO SIGNAL over a folder.
+  assert.ok(tile("Broken").querySelector(".art").classList.contains("none"));
+  assert.ok(!tile("Broken").querySelector(".art").classList.contains("loaded"));
+  assert.equal(tile("Broken").querySelector(".art").textContent, "▤");
+  // No picture on the box: a folder tile, as before.
+  assert.ok(!tile("Shooter").classList.contains("pic") && !tile("Shooter").querySelector("img"));
+  assert.equal(tile("Shooter").querySelector(".art").textContent, "▤");
+  // It still opens.
+  await t.open("Fighter");
+  assert.deepEqual(t.tiles(), ["Killer Instinct"]);
+  t.$(".back").click();
+  await flush();
+  // A new catalog with the same picture: not fetched again, whatever the
+  // token. A new picture: fetched, not the one known.
+  folders["system:mame"] = system(pic("Fighter", "aaa", "t2"));
+  await t.set(idleStates({ "media_player.arcade": s("idle", { catalog: "c2" }) }));
+  await flush();
+  assert.deepEqual(fighter(), [pic("Fighter", "aaa")]);
+  folders["system:mame"] = system(pic("Fighter", "bbb", "t2"));
+  await t.set(idleStates({ "media_player.arcade": s("idle", { catalog: "c3" }) }));
+  await flush();
+  await flush();
+  assert.deepEqual(fighter(), [pic("Fighter", "aaa"), pic("Fighter", "bbb", "t2")]);
+  assert.ok(tile("Fighter").querySelector(".art").classList.contains("loaded"));
+});
+
 // --- filters ---------------------------------------------------------------
 
 // What batocera/games answers: genre, year and rating by game id.

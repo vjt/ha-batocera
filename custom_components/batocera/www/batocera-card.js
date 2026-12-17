@@ -480,6 +480,9 @@ const STYLE = `
   .dir.system { justify-content: center; min-height: 96px; }
   .dir.system.logo .art { display: flex; aspect-ratio: 2 / 1; min-height: 0; background: transparent; }
   .dir.system.logo .art.none { display: none; }
+  /* A folder with a picture: as tall as a cover, its sign until it comes. */
+  .dir.pic .art { aspect-ratio: 3 / 4; min-height: 0; }
+  .dir.pic .art.loaded .sign { display: none; }
 
   /* Under Home Assistant's top bar, never over it; clear of the phone's
      notch and home bar. */
@@ -1543,6 +1546,12 @@ class BatoceraCard extends HTMLElement {
           bars.append(bar);
         }
         art.append(bars);
+      } else if (kind === "dir" && item.thumbnail) {  // the folder's picture
+        tile.classList.add("pic");
+        const img = el("img");
+        img.alt = "";
+        art.append(el("span", "sign", "▤"), img);
+        this._cover(art, img, item.thumbnail);
       } else {
         art.textContent = { fav: "★", recent: "⟲", dir: "▤" }[kind] || "";
       }
@@ -1631,7 +1640,8 @@ class BatoceraCard extends HTMLElement {
         .then((blob) => {
           if (!blob) throw new Error("no cover");
           const src = URL.createObjectURL(blob);
-          // The picture this one replaces (a system's new logo) goes.
+          // The picture this one replaces (a new logo, a folder's new
+          // picture) goes.
           const path = job.key.split("?")[0];
           for (const [key, old] of this._blobs) {
             if (key !== job.key && key.split("?")[0] === path) {
