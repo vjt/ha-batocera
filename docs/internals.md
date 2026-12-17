@@ -272,7 +272,7 @@ EmulationStation's web API lists games only, so the daemon reads the
 `thumbnail`, else the `image`, as for a game's cover. The id is the first 12
 hex digits of the MD5 of the picture's path, size and time of change: a
 picture made anew has another, the index is published again and the games
-are not. The file's path stays on the box. Older daemons leave `folders`
+are not. The file's path stays on the box. Daemons before 0.14.0 leave `folders`
 out, and their folders show no picture.
 
 `catalog/system/<name>` holds, gzip-compressed, one row per game:
