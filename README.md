@@ -81,10 +81,11 @@ own count, with the years before.
   ha-batocera leaves that setting alone unless `wake_on_lan=on` is in
   `/userdata/system/ha-batocera/ha-batocera.conf`, and then turns it on,
   if it is off, each time the daemon starts.
-- **Limits**: a daily playtime cap, a break after a block of play, a time
-  window in which games are allowed, a manual lock, and a warning some
-  minutes before the end, which the box says aloud once you give it a
-  voice. Batocera has no user profiles, so limits apply to the whole box.
+- **Limits**: a daily playtime cap, a break after a block of play or
+  started by hand, a time window in which games are allowed, a manual
+  lock, and a warning some minutes before the end, which the box says
+  aloud once you give it a voice. Batocera has no user profiles, so limits
+  apply to the whole box.
 
 <p align="center">
   <img src="docs/page-offline.jpg" width="300" alt="The Batocera page on a phone: the box is off, OFFLINE, no signal from the box, a POWER ON button; the games are still there to browse">
@@ -212,11 +213,12 @@ Assistant decides, the box obeys:
   break or the end of the window, the integration fires a `batocera_warning`
   event (`entry_id`, `name`, `reason`, `minutes_left`), once per game
   session.
-- At the daily limit, after a full block, outside the window or under the
-  manual lock, the running game is stopped, again every minute while one
-  keeps running. While locked, the page shows GAME OVER and launches are
-  refused; a game started on the box itself is stopped as soon as it starts,
-  since Batocera ignores the hook's exit code.
+- At the daily limit, after a full block, in a break started by hand,
+  outside the window or under the manual lock, the running game is
+  stopped, again every minute while one keeps running. While locked, the
+  page shows GAME OVER and launches are refused; a game started on the box
+  itself is stopped as soon as it starts, since Batocera ignores the hook's
+  exit code.
 - `binary_sensor.<box>_locked` says why in `reason` (`manual`, `window`,
   `limit` or `break`: the first that applies) and, in `until`, when games
   are allowed again, to the minute: the end of the break, then midnight if
@@ -228,11 +230,23 @@ Assistant decides, the box obeys:
 When "allowed until" is earlier than "allowed from", the window spans
 midnight; when they are equal, there is no window.
 
-Two buttons give more play, and they too take an admin: "New play block"
-ends the break and starts the play in a row over from now, a running game
-included; "Reset playtime today" starts today's playtime over from now.
-The sessions stay in the statistics as they were. The page shows both to
-admins only, at its top: NEW BLOCK and RESET TODAY.
+Three buttons change the lock by hand, and they too take an admin:
+
+- "Start break" starts a break now, as long as "Break" says; it is
+  unavailable while that is 0. The running game is stopped as at the end
+  of a block, the lock says until when and lifts then, and the play before
+  the break's end counts for no block.
+- "New play block" ends the break, earned or started by hand, and starts
+  the play in a row over from now, a running game included.
+- "Reset playtime today" starts today's playtime over from now; a break
+  stays as it is.
+
+The sessions stay in the statistics as they were. The page shows admins,
+at its top, the one that changes the lock: NEW BLOCK in a break, RESET
+TODAY at the daily limit, START BREAK while unlocked; none under the
+manual lock or outside the window, which none of them would lift. A press
+done says so in a toast: "New block: unlocked", "Today's playtime reset",
+"Break started, until 15:30".
 
 ### Said from the TV
 
@@ -292,7 +306,8 @@ For a box named "Arcade":
 | `number.arcade_warning` | minutes before a stop at which the warning comes, 5 by default, 0 = none |
 | `time.arcade_allowed_from`, `time.arcade_allowed_until` | the window in which games are allowed |
 | `switch.arcade_manual_lock` | locks the box until turned off |
-| `button.arcade_new_play_block` | ends the break: the play in a row counts from now |
+| `button.arcade_start_break` | starts a break now, as long as `number.arcade_break` says; unavailable while that is 0 |
+| `button.arcade_new_play_block` | ends the break, earned or started by hand: the play in a row counts from now |
 | `button.arcade_reset_playtime_today` | today's playtime counts from now |
 | `binary_sensor.arcade_locked` | on while games are not allowed; attributes `reason`: `manual`, `window`, `limit` or `break`, and `until`: when they are allowed again |
 

@@ -50,8 +50,9 @@ flowchart LR
 - The break after a block of play is not stored anywhere: Home Assistant
   works it out, at every message of the box and every minute, from the
   sessions it keeps (see Play statistics), the running one, the two numbers
-  and the time. While locked it knows when the lock ends, and looks again
-  at that instant.
+  and the time. A break started by hand is: its end is kept with the
+  limits, and the block counts the play after it only. While locked Home
+  Assistant knows when the lock ends, and looks again at that instant.
 - What the box says, the warning before a stop and the stop, is a sentence
   Home Assistant has the text-to-speech engine of its options make as an
   MP3, and publishes on `say` after `lock` and `cmd`. The daemon gives it to
