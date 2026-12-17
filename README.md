@@ -19,7 +19,8 @@ the TV live, quit a stuck game, and set daily playtime limits.
 A Batocera page in Home Assistant's sidebar: the box's games with their
 covers, favourites, recently played, one tile per system and per ROM folder
 (ROMs sorted into folders, by genre or anything else, are browsed as such,
-as EmulationStation's folder view shows them).
+as EmulationStation's folder view shows them, each folder with the picture
+EmulationStation shows for it).
 Each place says how many games it holds.
 
 <p>
@@ -359,7 +360,9 @@ restrict it. The installer points out the same, and `es_web_notifier`
   time keeps counting while paused.
 - **Gamelists.** Only the `gamelist.xml` next to the ROMs, or in a folder
   above them, is read. Without one, the name is the file name and there is no
-  cover.
+  cover. A folder's picture is the one the `gamelist.xml` in its system's ROM
+  folder gives it (`thumbnail`, else `image`); a folder without one there
+  shows none.
 - **Launch waits on an idle box.** With EmulationStation's `PowerSaverMode`
   set to `enhanced` or `instant`, an idle EmulationStation keeps a `/launch`
   queued until the next pad or keyboard input, or until the screensaver
