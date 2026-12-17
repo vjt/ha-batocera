@@ -1175,7 +1175,8 @@ class Daemon:
         if not isinstance(rid, str) or not REQ_ID.match(rid):
             log.warning("request without a valid id dropped: %.80r", payload)
             return
-        handler = {
+        op = req.get("op")
+        handler = isinstance(op, str) and {
             "cover": self.req_cover,
             "info": self.req_info,
             "launch": self.req_launch,
@@ -1183,8 +1184,8 @@ class Daemon:
             "refresh": self.req_refresh,
             "search": self.req_search,
             "shutdown": self.req_shutdown,
-        }.get(req.get("op"))
-        if handler is None:
+        }.get(op)
+        if not handler:
             log.warning("unknown request %.80r", payload)
             self.respond(rid, "bad_request")
         else:

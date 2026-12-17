@@ -1450,8 +1450,9 @@ class RequestTest(unittest.TestCase):
 
     def test_unknown_op(self):
         with self.assertLogs(hb.log, "WARNING"):
-            self.assertEqual(self.answer(op="reboot"),
-                             {"id": "0123abcd", "ok": False, "error": "bad_request"})
+            for op in ("reboot", [], {}, None):
+                self.assertEqual(self.answer(op=op),
+                                 {"id": "0123abcd", "ok": False, "error": "bad_request"}, op)
 
     def test_answers_are_not_retained(self):
         self.request(op="cover", game="nope")
