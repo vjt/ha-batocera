@@ -24,6 +24,7 @@ from .browse import (
     GameSearch,
     async_search_descriptions,
     browse,
+    parse_folder,
     parse_game,
     search,
     search_scope,
@@ -150,9 +151,13 @@ class BatoceraMediaPlayer(LiveEntity, MediaPlayerEntity):
         )
 
     def _image_url(self, content_id: str) -> str:
-        # A logo's URL changes with the logo, so no cache keeps the old one.
-        logo = self.box.logo_ids.get(content_id.removeprefix("system:"))
-        image_id = logo if content_id.startswith("system:") else None
+        # A logo's URL changes with the logo, and a folder's with its
+        # picture, so no cache keeps the old one.
+        if content_id.startswith("system:"):
+            image_id = self.box.logo_ids.get(content_id.removeprefix("system:"))
+        else:
+            folder = parse_folder(self.box, content_id)
+            image_id = folder[2] if folder else None
         return self.get_browse_image_url(MediaType.GAME, content_id, image_id)
 
     async def async_get_browse_image(
@@ -161,6 +166,9 @@ class BatoceraMediaPlayer(LiveEntity, MediaPlayerEntity):
         if media_content_id.startswith("system:"):
             logo = self.box.logos.get(media_content_id.removeprefix("system:"))
             return (logo, logo_type(logo)) if logo else (None, None)
+        if folder := parse_folder(self.box, media_content_id):
+            jpeg = await self.box.covers.async_get_folder(*folder)
+            return (jpeg, "image/jpeg") if jpeg else (None, None)
         game = parse_game(self.box, media_content_id)
         jpeg = await self.box.covers.async_get(game) if game else None
         return (jpeg, "image/jpeg") if jpeg else (None, None)

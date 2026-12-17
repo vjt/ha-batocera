@@ -7,7 +7,8 @@ Content ids:
     "recent", "recent:<s>"  games played last, newest first
     "system:<s>"          a system: its sub-folders, then its games at the top
     "dir:<s>:<folder>"    a sub-folder of a system ("Fighter", "Extra/Demos";
-                          everything after the second colon, colons included)
+                          everything after the second colon, colons included);
+                          its thumbnail is its picture, when the box has one
     "game:<s>:<id>"       one game: playable, never expanded
     "all", "all:<s>", "all:<s>:<folder>"  every game of every system by name, a
                           system's games, or a folder's, sub-folders included,
@@ -72,6 +73,15 @@ def parse_game(box: Box, content_id: str) -> Game | None:
     return game if game and game.system == system else None
 
 
+def parse_folder(box: Box, content_id: str) -> tuple[str, str, str] | None:
+    """(system, folder, id of its picture) of the folder with a picture a
+    content id names, or None."""
+    kind, _, rest = content_id.partition(":")
+    system, _, folder = rest.partition(":")
+    picture = box.folder_art.get(system, {}).get(folder) if kind == "dir" else None
+    return (system, folder, picture) if picture else None
+
+
 def fold(text: str) -> str:
     """Text as a search compares it: no accents, no case."""
     decomposed = unicodedata.normalize("NFKD", text)
@@ -116,11 +126,21 @@ def _under(game: Game, folder: str) -> bool:
 
 
 def _in_folder(
-    system: str, title: str, folder: str, games: list[Game], image_url: Callable[[str], str]
+    system: str,
+    title: str,
+    folder: str,
+    games: list[Game],
+    image_url: Callable[[str], str],
+    art: dict[str, str],
 ) -> BrowseMedia:
     """A system's folder ("" for the top): the sub-folders right under it,
-    then its own games."""
+    each with its picture if it is in art, then its own games."""
     prefix = f"{folder}/" if folder else ""
+
+    def tile(sub: str) -> BrowseMedia:
+        cid = f"dir:{system}:{prefix}{sub}"
+        return _folder(cid, sub, thumbnail=image_url(cid) if f"{prefix}{sub}" in art else None)
+
     subs = {
         g.folder[len(prefix):].split("/", 1)[0]
         for g in games
@@ -131,7 +151,7 @@ def _in_folder(
         content_id,
         title,
         [
-            *(_folder(f"dir:{system}:{prefix}{sub}", sub) for sub in sorted(subs, key=str.casefold)),
+            *(tile(sub) for sub in sorted(subs, key=str.casefold)),
             *(_item(g, image_url) for g in games if g.folder == folder),
         ],
     )
@@ -187,8 +207,8 @@ async def async_search_descriptions(
 
 def browse(box: Box, content_id: str | None, image_url: Callable[[str], str]) -> BrowseMedia:
     """The folder content_id names; image_url(content id) gives a game's
-    cover, or a system's logo, through Home Assistant's authenticated image
-    proxy."""
+    cover, a system's logo or a folder's picture, through Home Assistant's
+    authenticated image proxy."""
     content_id = content_id or ""
 
     names = {s["name"]: str(s.get("fullname") or s["name"]) for s in box.systems}
@@ -214,12 +234,13 @@ def browse(box: Box, content_id: str | None, image_url: Callable[[str], str]) ->
     if system and system not in names:
         raise BrowseError(f"No system {system} on {box.name}")
     games = box.system_games(system) if system else list(box.games.values())
+    art = box.folder_art.get(system, {})
     if kind == "system" and system:
-        return _in_folder(system, names[system], "", games, image_url)
+        return _in_folder(system, names[system], "", games, image_url, art)
     if kind == "dir" and system and folder:
         if not any(_under(g, folder) for g in games):
             raise BrowseError(f"No folder {folder} in {system} on {box.name}")
-        return _in_folder(system, folder.rsplit("/", 1)[-1], folder, games, image_url)
+        return _in_folder(system, folder.rsplit("/", 1)[-1], folder, games, image_url, art)
     if kind == "fav":
         title = "Favourites" + (f" · {names[system]}" if system else "")
         shown = sorted((g for g in games if g.favourite), key=lambda g: g.name.casefold())
