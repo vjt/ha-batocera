@@ -129,7 +129,8 @@ const STRINGS = {
 const SURE_MS = 4000;
 // How long the power button waits for the box to go off or come back.
 const POWER_MS = 120000;
-// Covers fetched at once: the box downscales them one by one.
+// Covers fetched at once: as many as Home Assistant asks of the box
+// (CONCURRENT in covers.py), which downscales them side by side.
 const COVERS_AT_ONCE = 4;
 // How long a launch may take before the card stops waiting for it.
 const START_MS = 30000;
