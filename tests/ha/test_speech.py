@@ -25,6 +25,7 @@ from custom_components.batocera import speech
 from conftest import TOPIC, suggested
 from test_break import LOCK_ON, STOP, played, rule
 from test_entities import call, end, play, published
+from test_reset import press
 
 MP3 = b"ID3 not really an mp3"
 MEDIA = "media-source://tts/tts.lessac?message=x"
@@ -97,6 +98,7 @@ def test_sentences():
         "Time is up. 2 hours of break now. You can play again at 3 30.")
     assert speech.time_up("break", 60, tomorrow, now) == (
         "Time is up. One hour of break now. You can play again tomorrow.")
+    assert speech.time_up("break", 0, None, now) == "Time is up. A break now."
     assert speech.time_up("limit", 0, tomorrow, now) == (
         "Time is up. That's all for today. You can play again tomorrow.")
     assert speech.time_up("window", 0, tomorrow, now) == (
@@ -186,6 +188,18 @@ async def test_the_manual_lock_names_no_time(hass, mqtt_mock, setup, freezer, tt
     await play(hass)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert asked(tts) == ["Time is up. No more games now.", "No games now."]
+
+
+async def test_a_break_with_no_end_names_no_time(hass, mqtt_mock, setup, freezer, tts):
+    await voice(hass, setup)
+    started = await play(hass, minutes_ago=5)
+    await press(hass, "button.arcade_start_break")  # Break is 0: until a new block
+    await end(hass, started)
+    await call(hass, "number", "set_value", "number.arcade_break", value=10)
+    await advance(hass, freezer, seconds=70)
+    await play(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert asked(tts) == ["Time is up. A break now.", "No games now."]
 
 
 async def test_without_a_voice_nothing_is_said(hass, mqtt_mock, setup, freezer, tts):

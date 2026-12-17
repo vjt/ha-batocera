@@ -20,14 +20,42 @@ def available(hass):
     return hass.states.get(START_BREAK).state != STATE_UNAVAILABLE
 
 
-async def test_no_break_without_its_length(hass, mqtt_mock, setup):
-    assert not available(hass)
-    await rule(hass, block=30, pause=0)
-    assert not available(hass)
-    await rule(hass, block=0, pause=10)  # no blocks: a break by hand only
-    assert available(hass)
-    await rule(hass, block=0, pause=0)
-    assert not available(hass)
+async def test_with_no_length_a_break_until_a_new_block(hass, mqtt_mock, setup, freezer):
+    assert available(hass)  # Break is 0
+    mqtt_mock.async_publish.reset_mock()
+    await press(hass, START_BREAK)
+    assert lock(hass) == (True, "break", None)
+    assert published(mqtt_mock) == [LOCK_ON]
+    await advance(hass, freezer, hours=5)
+    assert lock(hass) == (True, "break", None)
+    await rule(hass, block=0, pause=10)  # a length set meanwhile ends nothing
+    assert lock(hass) == (True, "break", None)
+    await press(hass, RESET_PLAYTIME)
+    assert lock(hass) == (True, "break", None)
+    await press(hass, NEW_BLOCK)
+    assert lock(hass) == (False, None, None)
+    assert published(mqtt_mock) == [LOCK_ON, LOCK_OFF]
+
+
+async def test_a_break_with_no_end_names_no_time_whatever_else_locks(hass, mqtt_mock, setup):
+    await call(hass, "time", "set_value", "time.arcade_allowed_from", time="08:00:00")
+    await call(hass, "time", "set_value", "time.arcade_allowed_until", time="09:00:00")
+    assert lock(hass) == (True, "window", "2026-03-03T08:00:00-08:00")
+    await press(hass, START_BREAK)
+    assert lock(hass) == (True, "window", None)
+
+
+async def test_a_new_block_after_a_break_with_no_end(hass, mqtt_mock, setup, freezer):
+    await rule(hass, block=30, pause=0)  # no blocks without a break length
+    started = await play(hass, minutes_ago=20)
+    mqtt_mock.async_publish.reset_mock()
+    await press(hass, START_BREAK)
+    assert published(mqtt_mock) == [LOCK_ON, STOP]
+    await advance(hass, freezer, seconds=5)
+    await end(hass, started)
+    await advance(hass, freezer, minutes=2)
+    await press(hass, NEW_BLOCK)
+    assert lock(hass) == (False, None, None)
 
 
 async def test_a_break_from_now(hass, mqtt_mock, setup, freezer):
@@ -118,7 +146,13 @@ async def test_a_restart_keeps_it(hass, mqtt_mock, setup, hass_storage, freezer)
     await press(hass, START_BREAK)
     await advance(hass, freezer, seconds=5)
     data = hass_storage[f"batocera.{setup.entry_id}"]["data"]
-    assert data["break_until"] == UNTIL
+    assert (data["break_until"], data["break_open"]) == (UNTIL, False)
+    await press(hass, NEW_BLOCK)
+    await rule(hass, block=0, pause=0)
+    await press(hass, START_BREAK)
+    await advance(hass, freezer, seconds=5)
+    data = hass_storage[f"batocera.{setup.entry_id}"]["data"]
+    assert (data["break_until"], data["break_open"]) == (None, True)
 
 
 async def test_a_restart_in_the_break(hass, mqtt_mock, entry, hass_storage, freezer):
@@ -132,3 +166,14 @@ async def test_a_restart_in_the_break(hass, mqtt_mock, entry, hass_storage, free
     assert lock(hass) == (True, "break", "2026-03-02T10:05:00-08:00")
     await move_to(hass, freezer, at(5))
     assert lock(hass) == (False, None, None)
+
+
+async def test_a_restart_in_a_break_with_no_end(hass, mqtt_mock, entry, hass_storage, freezer):
+    freezer.move_to(NOW)
+    stored(hass_storage, entry, [], break_open=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    fire(hass, "availability", "online")
+    fire(hass, "state", "idle")
+    await hass.async_block_till_done()
+    assert lock(hass) == (True, "break", None)

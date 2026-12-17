@@ -67,9 +67,10 @@ def warning(minutes: int, reason: str, pause: int) -> str:
 
 
 def time_up(reason: str, pause: int, until: datetime | None, now: datetime) -> str:
-    """The lock came on a running game."""
+    """The lock came on a running game; pause is the break's, 0 for one
+    with no end."""
     what = {
-        "break": f"{spoken_span(pause)} of break now.",
+        "break": f"{spoken_span(pause)} of break now." if pause else "A break now.",
         "limit": "That's all for today.",
     }.get(reason, "No more games now.")
     return _sentences("Time is up.", what, again(until, now))

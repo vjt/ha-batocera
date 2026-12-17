@@ -347,8 +347,10 @@ class Box:
         # Play before it counts for no block: a new one was given by hand,
         # or a break started by hand ends then.
         self.block_from: datetime | None = None
-        # The end of a break started by hand.
+        # The end of a break started by hand; with no Break length, it has
+        # none and lasts until a new block (break_open).
         self.break_until: datetime | None = None
+        self.break_open = False
         # Minutes before a stop at which the warning comes; 0 means none.
         self.warn_before = 5
 
@@ -398,6 +400,7 @@ class Box:
                 self.block_from = dt_util.parse_datetime(data["block_from"])
             if data.get("break_until"):
                 self.break_until = dt_util.parse_datetime(data["break_until"])
+            self.break_open = data.get("break_open", False)
             self.day = date.fromisoformat(data["day"])
             self.played = data["played"]
             if data.get("counted_until"):
@@ -776,18 +779,23 @@ class Box:
         self._update()
 
     def start_break(self) -> None:
-        """A break from now, play_break minutes long. The play before its
-        end counts for no block: the running game takes a few seconds to
-        close, a pause that short of the break would join it to the next."""
-        self.break_until = dt_util.now() + timedelta(minutes=self.play_break)
-        self.block_from = self.break_until
+        """A break from now, play_break minutes long; with no length, one
+        with no end, until a new block. The play before its end counts for
+        no block: the running game takes a few seconds to close, a pause
+        that short of the break would join it to the next."""
+        if self.play_break:
+            self.break_until = dt_util.now() + timedelta(minutes=self.play_break)
+            self.block_from = self.break_until
+        else:
+            self.break_open = True
         self._save()
         self._update()
 
     def new_block(self) -> None:
         """A new block of play from now: the play before it counts for no
         block, and the break, earned or started by hand, is over."""
-        self.block_from, self.break_until, self._warned = dt_util.now(), None, None
+        self.block_from, self._warned = dt_util.now(), None
+        self.break_until, self.break_open = None, False
         self._save()
         self._update()
 
@@ -835,9 +843,9 @@ class Box:
             now,
         )
 
-    def _hand_break(self, now: datetime) -> datetime | None:
-        """The end of the break started by hand, while it lasts."""
-        return self.break_until if self.break_until and now < self.break_until else None
+    def _in_hand_break(self, now: datetime) -> bool:
+        """Whether a break started by hand lasts."""
+        return self.break_open or (self.break_until is not None and now < self.break_until)
 
     def _limits_left(self, now: datetime, block: Block | None) -> dict[str, float]:
         """Seconds of play left by reason, for the limits that are set: the
@@ -848,7 +856,7 @@ class Box:
             left["limit"] = self.daily_limit * 60 - self.playtime()
         if (window_left := self._window_left(now)) is not None:
             left["window"] = window_left
-        if self._hand_break(now):
+        if self._in_hand_break(now):
             left["break"] = 0.0
         elif block is not None:
             left["break"] = 0.0 if block.break_until else self.play_block * 60 - block.played
@@ -864,11 +872,12 @@ class Box:
         """When no lock applies any more: after the break (the later end of
         the earned one and the one started by hand), then after midnight if
         today's limit is used up, then at the window's next opening. None
-        under the manual lock, which only a hand lifts."""
-        if self.manual_lock:
+        under the manual lock and in a break with no end, which only a hand
+        lifts."""
+        if self.manual_lock or self.break_open:
             return None
         at = now
-        for end in (block.break_until if block else None, self._hand_break(now)):
+        for end in (block.break_until if block else None, self.break_until):
             if end and end > at:
                 at = dt_util.as_local(end)
         if self.daily_limit and at.date() == now.date():
@@ -956,7 +965,8 @@ class Box:
         until = self.allowed_at()
         if self.started_at and self._locked_since and self.started_at >= self._locked_since:
             return speech.no_games(until, now)
-        return speech.time_up(self.lock_reason or "", self.play_break, until, now)
+        pause = 0 if self.break_open else self.play_break
+        return speech.time_up(self.lock_reason or "", pause, until, now)
 
     def _say(self, text: str) -> None:
         """Say text on the box, with the voice of the options: without one,
@@ -988,6 +998,7 @@ class Box:
             "warned": self._warned.isoformat() if self._warned else None,
             "block_from": self.block_from.isoformat() if self.block_from else None,
             "break_until": self.break_until.isoformat() if self.break_until else None,
+            "break_open": self.break_open,
             "day": self.day.isoformat(),
             "played": self.played,
             "counted_until": self.counted_until.isoformat() if self.counted_until else None,

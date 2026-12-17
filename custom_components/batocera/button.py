@@ -98,14 +98,10 @@ class PowerOnButton(BatoceraEntity, ButtonEntity):
 
 
 class StartBreakButton(BatoceraEntity, ButtonEntity):
-    """A break from now, as long as the Break number says: unavailable while
-    that is 0."""
+    """A break from now, as long as the Break number says; while that is 0,
+    one with no end, until a new play block."""
 
     _attr_icon = "mdi:timer-pause"
-
-    @property
-    def available(self) -> bool:
-        return self.box.play_break > 0
 
     async def async_press(self) -> None:
         await self.box.async_check_admin(self._context)
