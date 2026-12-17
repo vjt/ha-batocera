@@ -37,6 +37,38 @@ GAMELIST = """<?xml version="1.0"?>
 </gameList>
 """
 
+# Folders as EmulationStation keeps them in a system's gamelist.xml.
+FOLDERS = """<?xml version="1.0"?>
+<gameList>
+  <game><path>./Racing/Kart.zip</path><name>Kart</name></game>
+  <folder><path>./Racing</path><name>Racing</name>
+    <image>./images/racing-image.png</image>
+    <thumbnail>./images/_folder-Racing.png</thumbnail></folder>
+  <folder><path>./Fighting</path><image>./images/_folder-Fighting.png</image></folder>
+  <folder><path>./Extra</path><image>{top}/images/_folder-Extra.png</image></folder>
+  <folder><path>{top}/Extra/Demos</path><thumbnail>./images/_folder-Demos.png</thumbnail></folder>
+  <folder><path>./Bare</path><name>Bare</name></folder>
+  <folder><path>../snes/Racing</path><image>./images/elsewhere.png</image></folder>
+  <folder><path>.</path><image>./images/top.png</image></folder>
+  <folder><image>./images/nowhere.png</image></folder>
+</gameList>
+"""
+
+
+def folder_tree(tmp, system="megadrive"):
+    """A system's ROM folder under tmp/roms with FOLDERS as its gamelist and
+    a picture for Racing, Extra and Extra/Demos (none for Fighting), and
+    the games EmulationStation lists in it: one in Racing, one in
+    Extra/Demos, one in Bare, one at the top."""
+    top = tmp / "roms" / system
+    (top / "images").mkdir(parents=True)
+    (top / "gamelist.xml").write_text(FOLDERS.format(top=top))
+    for name in ("Racing", "Extra", "Demos"):
+        (top / "images" / f"_folder-{name}.png").write_bytes(b"\x89PNG " + name.encode())
+    return top, [{"id": f"f{i}", "path": str(top / rom), "name": Path(rom).stem}
+                 for i, rom in enumerate(["Racing/Kart.zip", "Extra/Demos/Demo.zip",
+                                          "Bare/Alone.zip", "Top.zip"])]
+
 
 # EmulationStation's answers, made up from its source: see the file's _note.
 SYNTHETIC = json.loads(Path(__file__).with_name("es_synthetic.json").read_text())
@@ -818,6 +850,86 @@ class CatalogTest(TempDirTest):
         self.assertEqual(len(found), hb.SEARCH_MAX)
         self.assertEqual(found[0], hb.game_id("/userdata/roms/snes/000.sfc"))
         self.assertEqual(found[-1], hb.game_id("/userdata/roms/snes/199.sfc"))
+
+    def test_folder_art(self):
+        top, _ = folder_tree(self.tmp)
+        # The thumbnail, else the image; by the folder's place under the
+        # system's ROM folder, however the gamelist writes it. Nothing for a
+        # folder without a picture, outside the ROM folder, or the top.
+        self.assertEqual(hb.folder_art(str(top)), {
+            "Racing": str(top / "images/_folder-Racing.png"),
+            "Fighting": str(top / "images/_folder-Fighting.png"),
+            "Extra": str(top / "images/_folder-Extra.png"),
+            "Extra/Demos": str(top / "images/_folder-Demos.png"),
+        })
+        self.assertEqual(hb.folder_art(str(self.tmp / "roms" / "snes")), {})  # no gamelist
+        (top / "gamelist.xml").write_text("<gameList><folder>")
+        with self.assertLogs(hb.log, "WARNING"):
+            self.assertEqual(hb.folder_art(str(top)), {})
+
+    def test_picture_id(self):
+        picture = self.tmp / "racing.png"
+        picture.write_bytes(b"\x89PNG one")
+        first = hb.picture_id(str(picture))
+        self.assertRegex(first, r"^[0-9a-f]{12}$")
+        self.assertEqual(hb.picture_id(str(picture)), first)
+        # Written again, another picture: by its time, by its size.
+        stat = picture.stat()
+        os.utime(picture, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))
+        second = hb.picture_id(str(picture))
+        self.assertNotEqual(second, first)
+        picture.write_bytes(b"\x89PNG three")
+        os.utime(picture, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))
+        self.assertNotEqual(hb.picture_id(str(picture)), second)
+        # The same bytes elsewhere are another file. No file, no id.
+        other = self.tmp / "fighting.png"
+        shutil.copy2(picture, other)
+        self.assertNotEqual(hb.picture_id(str(other)), hb.picture_id(str(picture)))
+        self.assertIsNone(hb.picture_id(str(self.tmp / "gone.png")))
+        self.assertIsNone(hb.picture_id(str(self.tmp)))
+        self.assertIsNone(hb.picture_id("bad\0name.png"))
+
+    def folder_catalog(self, view="always"):
+        if not hasattr(self, "tree"):
+            self.tree = folder_tree(self.tmp)
+        top, games = self.tree
+        built = hb.build_catalog(SYNTHETIC["systems"], {"megadrive": games},
+                                 {"FolderViewMode": view}, self.tmp / "roms")
+        return top, built["megadrive"]
+
+    def test_folders_shown_say_their_picture(self):
+        top, system = self.folder_catalog()
+        # The folders the page shows, Extra for Extra/Demos too, that have a
+        # picture on the box: Fighting has no game, Bare no picture.
+        self.assertEqual(system.entry["folders"], {
+            name: hb.picture_id(str(top / f"images/_folder-{name.split('/')[-1]}.png"))
+            for name in ("Extra", "Extra/Demos", "Racing")})
+        # The files stay on the box: Home Assistant names a folder.
+        self.assertEqual(system.art, {
+            "Racing": str(top / "images/_folder-Racing.png"),
+            "Extra": str(top / "images/_folder-Extra.png"),
+            "Extra/Demos": str(top / "images/_folder-Demos.png")})
+        self.assertNotIn(str(self.tmp), json.dumps(system.entry) + system.data.decode())
+
+    def test_a_new_picture_is_a_new_index_entry_not_new_games(self):
+        top, before = self.folder_catalog()
+        (top / "images/_folder-Racing.png").write_bytes(b"\x89PNG another mosaic")
+        (top / "images/_folder-Demos.png").unlink()
+        _, after = self.folder_catalog()
+        self.assertEqual(after.entry["hash"], before.entry["hash"])
+        self.assertNotEqual(after.entry["folders"]["Racing"], before.entry["folders"]["Racing"])
+        self.assertEqual(after.entry["folders"]["Extra"], before.entry["folders"]["Extra"])
+        self.assertEqual(list(after.entry["folders"]), ["Extra", "Racing"])  # Demos' is gone
+
+    def test_folders_not_shown_have_no_picture(self):
+        # Every game at the top: no folder, so no picture, and no gamelist read.
+        _, system = self.folder_catalog("never")
+        self.assertNotIn("folders", system.entry)
+        self.assertEqual(system.art, {})
+        # A single game in its folder shows in its place: Racing, Extra/Demos
+        # and Bare are not shown.
+        _, system = self.folder_catalog("having multiple games")
+        self.assertNotIn("folders", system.entry)
 
     def test_es_settings(self):
         path = self.tmp / "es_settings.cfg"
@@ -1734,6 +1846,94 @@ NET_ADDRS = [{
     ],
 }]
 ETHTOOL = "Settings for eth0:\n\tSupports Wake-on: {}\n\tWake-on: {}\n\tLink detected: yes\n"
+
+
+class FolderPictureTest(TempDirTest):
+    """The pictures of the folders, from the gamelist to the cover request."""
+
+    def setUp(self):
+        super().setUp()
+        self.top, games = folder_tree(self.tmp)
+        self.fake = FakeEs()
+        self.addCleanup(self.fake.close)
+        self.fake.systems = SYNTHETIC["systems"][:1]
+        self.fake.games = {"megadrive": games}
+        self.run = FfmpegRecorder()
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(),
+                           es=hb.EsApi(self.fake.url), rom_root=self.tmp / "roms",
+                           settings=lambda: {"FolderViewMode": "always"})
+        self.refresh()
+
+    def refresh(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.refresh_catalog()
+        published = [t.removeprefix("batocera/test/") for t, _ in self.run.published()
+                     if "/catalog/" in t]
+        self.run.calls.clear()
+        return published
+
+    def answer(self, **req):
+        self.d.on_mqtt("batocera/test/req " + json.dumps({"id": "0123abcd", "op": "cover", **req}))
+        [answer] = [json.loads(p) for t, p in self.run.published() if "/resp/" in t]
+        self.calls = [cmd for cmd, _ in self.run.calls]
+        self.run.calls.clear()
+        return answer
+
+    def test_a_new_picture_publishes_the_index_alone(self):
+        self.assertEqual(self.refresh(), [])  # nothing changed
+        index = json.loads(self.d.index_sent)
+        self.assertEqual(list(index[0]["folders"]), ["Extra", "Extra/Demos", "Racing"])
+        (self.top / "images/_folder-Racing.png").write_bytes(b"\x89PNG another mosaic")
+        self.assertEqual(self.refresh(), ["catalog/index"])
+        self.assertNotEqual(json.loads(self.d.index_sent)[0]["folders"]["Racing"],
+                            index[0]["folders"]["Racing"])
+
+    def test_cover_of_a_folder(self):
+        asked = len(self.fake.requests)
+        answer = self.answer(system="megadrive", folder="Extra/Demos")
+        self.assertEqual(base64.b64decode(answer.pop("jpeg")), b"\xff\xd8fake")
+        self.assertEqual(answer, {"id": "0123abcd", "ok": True})
+        # Its file, read by ffmpeg as a game's cover is: EmulationStation is not asked.
+        [ffmpeg] = [cmd for cmd in self.calls if "ffmpeg" in cmd]
+        self.assertEqual(ffmpeg[:4], ["nice", "-n", "19", "ffmpeg"])
+        self.assertEqual(ffmpeg[ffmpeg.index("-i") + 1], str(self.top / "images/_folder-Demos.png"))
+        self.assertIn("scale='min(256,iw)':'min(256,ih)':force_original_aspect_ratio=decrease", ffmpeg)
+        self.assertEqual(len(self.fake.requests), asked)
+
+    def test_only_a_folder_the_catalog_read(self):
+        # Never a path from the broker: a folder is named, and only one the
+        # catalog shows with a picture has a file to read.
+        picture = str(self.top / "images/_folder-Racing.png")
+        for req in ({"system": "megadrive", "folder": "Fighting"},  # no game in it
+                    {"system": "megadrive", "folder": "Bare"},  # no picture
+                    {"system": "megadrive", "folder": "Nope"},
+                    {"system": "megadrive", "folder": ""},
+                    {"system": "megadrive", "folder": "Racing/../Racing"},
+                    {"system": "megadrive", "folder": picture},
+                    {"system": "megadrive", "folder": "images/_folder-Racing.png"},
+                    {"system": "megadrive", "folder": ["Racing"]},
+                    {"system": "snes", "folder": "Racing"},
+                    {"system": ["megadrive"], "folder": "Racing"},
+                    {"folder": "Racing"}):
+            self.assertEqual(self.answer(**req), {"id": "0123abcd", "ok": False, "error": "no_cover"},
+                             req)
+            self.assertFalse([cmd for cmd in self.calls if "ffmpeg" in cmd], req)
+
+    def test_a_picture_ffmpeg_cannot_read(self):
+        self.d.run = self.run = Recorder()  # ffmpeg writes nothing
+        with self.assertLogs(hb.log, "WARNING"):
+            self.assertEqual(self.answer(system="megadrive", folder="Racing")["error"], "failed")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+    def test_cover_of_a_folder_for_real(self):
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        "testsrc=size=1200x900", "-frames:v", "1",
+                        str(self.top / "images/_folder-Racing.png")], check=True)
+        self.d.run = self.run = RealFfmpeg()
+        jpeg = base64.b64decode(self.answer(system="megadrive", folder="Racing")["jpeg"])
+        size = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height",
+                               "-of", "csv=p=0", "-"], input=jpeg, capture_output=True, check=True)
+        self.assertEqual(size.stdout.decode().strip(), "256,192")
 
 
 class NetRecorder(Recorder):

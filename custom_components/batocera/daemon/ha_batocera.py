@@ -384,6 +384,7 @@ class SystemCatalog(NamedTuple):
     data: bytes         # the rows, as compact JSON
     roms: dict          # id -> Rom
     texts: dict         # id -> (name, description), folded, of the games with one
+    art: dict           # folder -> the file of its picture, of the folders with one
 
 
 def truthy(value):
@@ -587,6 +588,48 @@ def shown_folders(folders, view):
     return shown
 
 
+def rom_top(path, roms=ROMS):
+    """The ROM folder of the system a ROM is under: /userdata/roms/mame for
+    /userdata/roms/mame/Fighter/kinst.zip. Only for a ROM rom_folder finds
+    a folder for."""
+    return os.path.join(*Path(os.path.normpath(path)).parts[:len(roms.parts) + 1])
+
+
+def folder_art(top):
+    """folder -> the file of its picture, for the folders the gamelist.xml
+    of a system's ROM folder gives one: the thumbnail, else the image, as
+    for a game's cover. Folders are named as rom_folder names them."""
+    gamelist = os.path.join(top, "gamelist.xml")
+    try:
+        folders = ET.parse(gamelist).getroot().iter("folder")
+    except FileNotFoundError:
+        return {}
+    except (ET.ParseError, OSError) as err:
+        log.warning("cannot read %s: %s", gamelist, err)
+        return {}
+    art = {}
+    for node in folders:
+        place = os.path.normpath(os.path.join(top, node.findtext("path") or ""))
+        image = node.findtext("thumbnail") or node.findtext("image")
+        if image and place.startswith(top + "/"):
+            art[place[len(top) + 1:]] = os.path.normpath(os.path.join(top, image))
+    return art
+
+
+def picture_id(path):
+    """An id for a picture's file as it is now, None when it is no file:
+    12 hex digits of the MD5 of its path, size and time of change. A
+    picture written again is another one, and its path stays on the box."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if not S_ISREG(st.st_mode):
+        return None
+    name = f"{path}\0{st.st_size}\0{st.st_mtime_ns}"
+    return hashlib.md5(name.encode(), usedforsecurity=False).hexdigest()[:12]
+
+
 # What may come before <svg>: blanks, an XML declaration, comments, a DOCTYPE
 # (with its own entities, as Illustrator writes it). Skipped one piece at a
 # time: one pattern repeating them all backtracks for ages on what is no SVG.
@@ -611,20 +654,26 @@ def image_type(data):
     return None
 
 
-def catalog_system(system, games, kid_mode, folder_view):
+def catalog_system(system, games, kid_mode, folder_view, rom_root=ROMS):
     """One system's catalog, or None when no game of it is shown. Each
     game's folder is the one EmulationStation lists it in, by folder_view:
-    it counts a folder's games before Kid mode leaves some out."""
+    it counts a folder's games before Kid mode leaves some out. A folder
+    shown, or one above it, has the picture its gamelist.xml gives it."""
     name = system["name"]
     rows, roms, texts = {}, {}, {}
+    shown, tops = set(), set()  # the folders shown; the ROM folders they are under
     games = [game for game in games
              if isinstance(game.get("path"), str) and game["path"]
              and not truthy(game.get("hidden"))]
-    folders = shown_folders([rom_folder(game["path"]) for game in games], folder_view)
+    folders = shown_folders([rom_folder(game["path"], rom_root) for game in games], folder_view)
     for game, folder in zip(games, folders):
         path = game["path"]
         if kid_mode and not truthy(game.get("kidgame")):
             continue
+        if folder:
+            parts = folder.split("/")
+            shown.update("/".join(parts[:depth + 1]) for depth in range(len(parts)))
+            tops.add(rom_top(path, rom_root))
         gid = game_id(path)
         media = next((key for key in COVER_KEYS if game.get(key)), None)
         flags = (FAVOURITE if truthy(game.get("favorite")) else 0) | (HAS_COVER if media else 0)
@@ -650,7 +699,14 @@ def catalog_system(system, games, kid_mode, folder_view):
         "count": len(ordered),
         "hash": hashlib.sha256(data).hexdigest()[:12],
     }
-    return SystemCatalog(entry, data, roms, texts)
+    art, ids = {}, {}
+    for top in sorted(tops):
+        for folder, image in sorted(folder_art(top).items()):
+            if folder in shown and (pid := picture_id(image)):
+                art[folder], ids[folder] = image, pid
+    if ids:  # folder -> the id of its picture: a new picture, a new index
+        entry["folders"] = ids
+    return SystemCatalog(entry, data, roms, texts, art)
 
 
 def catalog_systems(systems):
@@ -663,7 +719,7 @@ def catalog_systems(systems):
             and not truthy(s.get("collection"))]
 
 
-def build_catalog(systems, games, settings=None):
+def build_catalog(systems, games, settings=None, rom_root=ROMS):
     """name -> SystemCatalog, from /systems and {name: /games} (systems
     whose games are missing are left out), as EmulationStation's settings
     have it: in Kid mode, kid games only; folders as each system shows them."""
@@ -673,7 +729,7 @@ def build_catalog(systems, games, settings=None):
     for system in catalog_systems(systems):
         if system["name"] in games:
             found = catalog_system(system, games[system["name"]], kid_mode,
-                                   es_folder_view(settings, system["name"]))
+                                   es_folder_view(settings, system["name"]), rom_root)
             if found:
                 catalog[system["name"]] = found
     return catalog
@@ -849,7 +905,8 @@ def descendants(pid):
 class Daemon:
     def __init__(self, base, env, run=subprocess.run, now=time.time, es=None,
                  settings=es_settings, hotkeys=HOTKEYS, screen_every=SCREEN_EVERY,
-                 es_alive=es_alive, shutdown_flag=SHUTDOWN_FLAG, wake_on_lan=False):
+                 es_alive=es_alive, shutdown_flag=SHUTDOWN_FLAG, wake_on_lan=False,
+                 rom_root=ROMS):
         self.base = base
         self.env = env
         self.run = run
@@ -861,6 +918,7 @@ class Daemon:
         self.es_alive = es_alive
         self.shutdown_flag = shutdown_flag
         self.wake_on_lan = wake_on_lan  # turn Wake-on-LAN on: wake_on_lan=on
+        self.rom_root = rom_root  # where each system's ROM folder is
         self.shutting_down = None  # the shutdown in progress: {rid, until}
         self.network_sent = None  # the network report on the broker
         self.wol_tried = False  # Wake-on-LAN armed once per run, if it was off
@@ -1127,23 +1185,39 @@ class Daemon:
             return None
         return rom
 
+    def find_picture(self, req):
+        """The file of the picture of the catalog's folder a request names,
+        or None. Only a folder the catalog read is taken: never a path from
+        the broker."""
+        system, folder = req.get("system"), req.get("folder")
+        found = self.catalog.get(system) if isinstance(system, str) else None
+        return found.art.get(folder) if found and isinstance(folder, str) else None
+
     def req_cover(self, rid, req):
-        rom = self.find_rom(req)
-        if rom is None:
-            return self.respond(rid, "unknown_game")
-        if rom.media is None:
-            return self.respond(rid, "no_cover")
-        try:
-            image = self.es.media(rom.system, rom.es_id, rom.media)
-        except EsError as err:
-            log.warning("cover of %s: %s", rom.path, err)
-            return self.respond(rid, "es_unreachable")
-        if not image:
-            return self.respond(rid, "no_cover")
-        with tempfile.NamedTemporaryFile(prefix="ha-batocera-") as src:
-            src.write(image)
-            src.flush()
-            jpeg = make_cover(src.name, self.run, size=THUMB_SIZE, nice=True)
+        """A game's cover, from EmulationStation, or with "folder" a
+        folder's picture, from its file: a small JPEG."""
+        if "folder" in req:
+            image = self.find_picture(req)
+            if image is None:
+                return self.respond(rid, "no_cover")
+            jpeg = make_cover(image, self.run, size=THUMB_SIZE, nice=True)
+        else:
+            rom = self.find_rom(req)
+            if rom is None:
+                return self.respond(rid, "unknown_game")
+            if rom.media is None:
+                return self.respond(rid, "no_cover")
+            try:
+                image = self.es.media(rom.system, rom.es_id, rom.media)
+            except EsError as err:
+                log.warning("cover of %s: %s", rom.path, err)
+                return self.respond(rid, "es_unreachable")
+            if not image:
+                return self.respond(rid, "no_cover")
+            with tempfile.NamedTemporaryFile(prefix="ha-batocera-") as src:
+                src.write(image)
+                src.flush()
+                jpeg = make_cover(src.name, self.run, size=THUMB_SIZE, nice=True)
         if jpeg is None:
             return self.respond(rid, "failed")
         self.respond(rid, jpeg=base64.b64encode(jpeg).decode())
@@ -1369,7 +1443,7 @@ class Daemon:
                     games[name] = self.es.games(name)
                 except EsError as err:
                     log.warning("catalog of %s: %s", name, err)
-        fresh = build_catalog(systems, games, settings)
+        fresh = build_catalog(systems, games, settings, self.rom_root)
         catalog = {}
         for name in names:  # a system that was not read keeps what it had
             found = fresh.get(name) if name in games else self.catalog.get(name)
