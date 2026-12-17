@@ -44,6 +44,7 @@ ROLES = {
     "power_on": ("button", "power_on"),
     "new_block": ("button", "new_block"),
     "reset_playtime": ("button", "reset_playtime"),
+    "start_break": ("button", "start_break"),
 }
 
 

@@ -17,6 +17,7 @@ const ENTITIES = {
   limit: "number.arcade_daily_limit", manual: "switch.arcade_manual_lock",
   screen: "image.arcade_screen", shutdown: "button.arcade_shut_down", power_on: "button.arcade_power_on",
   new_block: "button.arcade_new_play_block", reset_playtime: "button.arcade_reset_playtime_today",
+  start_break: "button.arcade_start_break",
 };
 const s = (state, attributes = {}) => ({ state, attributes, last_changed: new Date().toISOString() });
 
@@ -104,6 +105,8 @@ async function mount(states = idleStates(), { control = true, admin = false, ws 
   window.URL.revokeObjectURL = () => {};
   const calls = [];
   const wsCalls = [];
+  const toasts = [];  // what the frontend would show
+  window.addEventListener("hass-notification", (e) => toasts.push(e.detail.message));
   const fetched = [];
   ws = { "media_player/browse_media": browseMedia(folders), "media_player/search_media": searchMedia(folders), ...ws };
   const card = window.document.createElement("batocera-card");
@@ -175,7 +178,7 @@ async function mount(states = idleStates(), { control = true, admin = false, ws 
   // The system each game tile says it is from.
   const systems = () => $$(".grid .tile .ts").map((n) => n.textContent);
   return {
-    window, card, root, $, $$, calls, wsCalls, fetched, sent, asked, set, text, shown, tiles, open, type, search,
+    window, card, root, $, $$, calls, wsCalls, fetched, toasts, sent, asked, set, text, shown, tiles, open, type, search,
     services, select, options, filter, labels, use, systems,
   };
 }
@@ -410,30 +413,96 @@ test("power: a refused press gives the button back", async () => {
   assert.ok(!t.$(".power").disabled);
 });
 
-test("more play: a new block and a new day, for admins only", async () => {
-  const resets = {
-    "button.arcade_new_play_block": s("unknown"),
-    "button.arcade_reset_playtime_today": s("unknown"),
-  };
-  const locked = { "binary_sensor.arcade_locked": s("on", { reason: "break" }), ...resets };
-  const t = await mount(idleStates(locked), { admin: true });
-  assert.ok(t.shown(".ctl") && t.shown(".block") && t.shown(".today"));
-  assert.ok(!t.shown(".pause") && !t.shown(".kill"));
+const lockedFor = (reason, until = null) => ({ "binary_sensor.arcade_locked": s("on", { reason, until }) });
+const MORE = {
+  "button.arcade_new_play_block": s("unknown"),
+  "button.arcade_reset_playtime_today": s("unknown"),
+  "button.arcade_start_break": s("unknown"),
+};
+// Which of the three an admin sees.
+const more = (t) => [".block", ".today", ".break"].filter((q) => t.shown(q));
+
+test("more play or a break: the button that changes the lock, for admins only", async () => {
+  const t = await mount(idleStates(MORE), { admin: true });
+  assert.deepEqual(more(t), [".break"]);  // unlocked
+  assert.ok(t.shown(".ctl") && !t.shown(".pause") && !t.shown(".kill"));
+  assert.equal(t.text(".break"), "☕ START BREAK");
+  await t.set(idleStates({ ...MORE, ...lockedFor("break", "2026-03-02T15:30:00+01:00") }));
+  assert.deepEqual(more(t), [".block"]);
   assert.equal(t.text(".block"), "↻ NEW BLOCK");
+  await t.set(idleStates({ ...MORE, ...lockedFor("limit") }));
+  assert.deepEqual(more(t), [".today"]);
   assert.equal(t.text(".today"), "↻ RESET TODAY");
+  for (const reason of ["manual", "window"]) {  // neither would lift these
+    await t.set(idleStates({ ...MORE, ...lockedFor(reason) }));
+    assert.deepEqual(more(t), []);
+    assert.ok(!t.shown(".ctl"));
+  }
+  await t.set(playingStates({}, MORE));  // next to pause and kill
+  assert.ok(t.shown(".pause") && t.shown(".kill"));
+  assert.deepEqual(more(t), [".break"]);
+  // Unavailable: no break length set.
+  await t.set(idleStates({ ...MORE, "button.arcade_start_break": s("unavailable") }));
+  assert.deepEqual(more(t), []);
+  await t.set(idleStates({ ...MORE, ...lockedFor("limit"), "button.arcade_reset_playtime_today": s("unavailable") }));
+  assert.deepEqual(more(t), []);
+  // Not known whether locked: no break offered.
+  await t.set(idleStates({ ...MORE, "binary_sensor.arcade_locked": s("unavailable") }));
+  assert.deepEqual(more(t), []);
+  const player = await mount(idleStates(MORE));  // may play, sets no limits
+  assert.ok(!player.shown(".ctl"));
+  assert.deepEqual(more(player), []);
+});
+
+test("more play: each press says what it did", async () => {
+  const t = await mount(idleStates({ ...MORE, ...lockedFor("break", "2026-03-02T15:30:00+01:00") }), { admin: true });
   t.$(".block").click();
+  await flush();
+  assert.deepEqual(t.toasts, ["New block: unlocked"]);
+  await t.set(idleStates({ ...MORE, ...lockedFor("limit") }));
   t.$(".today").click();
   await flush();
+  assert.deepEqual(t.toasts, ["New block: unlocked", "Today's playtime reset"]);
   assert.deepEqual(t.sent(), [
     ["button", "press", { entity_id: "button.arcade_new_play_block" }],
     ["button", "press", { entity_id: "button.arcade_reset_playtime_today" }],
   ]);
-  await t.set(playingStates({}, resets));  // next to pause and kill
-  assert.ok(t.shown(".pause") && t.shown(".kill") && t.shown(".block") && t.shown(".today"));
-  await t.set(idleStates({ ...locked, "button.arcade_reset_playtime_today": s("unavailable") }));
-  assert.ok(t.shown(".block") && !t.shown(".today"));
-  const player = await mount(idleStates(locked));  // may play, sets no limits
-  assert.ok(!player.shown(".ctl") && !player.shown(".block") && !player.shown(".today"));
+  // A refusal is the frontend's own message: no toast of ours.
+  t.services(() => Promise.reject(new Error("no")));
+  t.$(".today").click();
+  await flush();
+  assert.equal(t.toasts.length, 2);
+});
+
+test("a break: the toast says until when, once the lock does", async () => {
+  const t = await mount(idleStates(MORE), { admin: true });
+  const inBreak = idleStates({ ...MORE, ...lockedFor("break", "2026-03-02T15:30:00+01:00") });
+  // The answer first: the lock that says until when comes after it.
+  t.$(".break").click();
+  await flush();
+  assert.deepEqual(t.sent(), [["button", "press", { entity_id: "button.arcade_start_break" }]]);
+  assert.deepEqual(t.toasts, []);
+  await t.set(inBreak);
+  assert.deepEqual(t.toasts, ["Break started, until 15:30"]);
+  await t.set(inBreak);
+  assert.equal(t.toasts.length, 1);
+  // The lock first, then the answer.
+  await t.set(idleStates(MORE));
+  let answer;
+  t.services(() => new Promise((resolve) => { answer = resolve; }));
+  t.$(".break").click();
+  await t.set(inBreak);
+  assert.equal(t.toasts.length, 1);
+  answer();
+  await flush();
+  assert.deepEqual(t.toasts, ["Break started, until 15:30", "Break started, until 15:30"]);
+  // Refused: nothing changes, nothing is said, not even at a later break.
+  await t.set(idleStates(MORE));
+  t.services(() => Promise.reject(new Error("no")));
+  t.$(".break").click();
+  await flush();
+  await t.set(inBreak);
+  assert.equal(t.toasts.length, 2);
 });
 
 // --- browsing ---------------------------------------------------------

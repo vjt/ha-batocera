@@ -51,6 +51,7 @@ async def test_one_card_per_box(hass, mqtt_mock, setup):
             "power_on": "button.arcade_power_on",
             "new_block": "button.arcade_new_play_block",
             "reset_playtime": "button.arcade_reset_playtime_today",
+            "start_break": "button.arcade_start_break",
         },
     }
 
