@@ -30,15 +30,16 @@ const STRINGS = {
   shutDown: "⏻ SHUT DOWN",
   shutDownSure: "⏻ SURE?",
   goingOff: "⏻ BYE…",
-  newBlock: "↻ NEW BLOCK",
-  newBlockTitle: "End the break: the play in a row counts from now",
+  newBlock: "▶ END BREAK",
+  newBlockTitle: "End the break, earned or started by hand: the play in a row counts from now",
   resetToday: "↻ RESET TODAY",
   resetTodayTitle: "Today's playtime counts from now",
   startBreak: "☕ START BREAK",
-  startBreakTitle: "A break from now, as long as the Break setting: a running game stops",
-  newBlockDone: "New block: unlocked",
+  startBreakTitle: "A break from now, as long as the Break setting, or until END BREAK with none: a running game stops",
+  newBlockDone: "Break over: unlocked",
   resetTodayDone: "Today's playtime reset",
   breakStarted: (time) => `Break started, until ${time}`,
+  breakStartedOpen: "Break started, until END BREAK",
   powerOn: "⏻ POWER ON",
   waking: "⏻ WAKING…",
   offline: "OFFLINE",
@@ -48,7 +49,7 @@ const STRINGS = {
     manual: "LOCKED BY HAND",
     window: "OUTSIDE PLAY HOURS",
     limit: "NO TIME LEFT TODAY",
-    break: "BREAK",
+    break: "BREAK UNTIL END BREAK",  // one with no end
   },
   breakUntil: (time) => `BREAK UNTIL ${time}`,
   insertCoin: "INSERT COIN",
@@ -1853,8 +1854,9 @@ class BatoceraCard extends HTMLElement {
     const lock = this._state("locked");
     if (!this._breaking || lock === this._breaking.before) return;
     this._breaking = undefined;
-    const time = lock && lock.state === "on" && breakEnd(lock);
-    if (time) this._toast(STRINGS.breakStarted(time));
+    if (!lock || lock.state !== "on" || lock.attributes.reason !== "break") return;
+    const time = breakEnd(lock);
+    this._toast(time ? STRINGS.breakStarted(time) : STRINGS.breakStartedOpen);
   }
 
   // A toast, as the frontend shows its own.

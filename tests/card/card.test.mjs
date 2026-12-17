@@ -310,8 +310,9 @@ test("offline and locked banners", async () => {
   await t.set(idleStates({ "binary_sensor.arcade_locked": s("on", { reason: "break", until }) }));
   assert.equal(t.text(".banner .big"), "GAME OVER — LOCKED");
   assert.equal(t.text(".banner .note"), "BREAK UNTIL 15:30");
+  // One started by hand with no Break length has no end.
   await t.set(idleStates({ "binary_sensor.arcade_locked": s("on", { reason: "break", until: null }) }));
-  assert.equal(t.text(".banner .note"), "BREAK");
+  assert.equal(t.text(".banner .note"), "BREAK UNTIL END BREAK");
 });
 
 test("browse only for those who may not play", async () => {
@@ -429,7 +430,7 @@ test("more play or a break: the button that changes the lock, for admins only", 
   assert.equal(t.text(".break"), "☕ START BREAK");
   await t.set(idleStates({ ...MORE, ...lockedFor("break", "2026-03-02T15:30:00+01:00") }));
   assert.deepEqual(more(t), [".block"]);
-  assert.equal(t.text(".block"), "↻ NEW BLOCK");
+  assert.equal(t.text(".block"), "▶ END BREAK");
   await t.set(idleStates({ ...MORE, ...lockedFor("limit") }));
   assert.deepEqual(more(t), [".today"]);
   assert.equal(t.text(".today"), "↻ RESET TODAY");
@@ -441,7 +442,7 @@ test("more play or a break: the button that changes the lock, for admins only", 
   await t.set(playingStates({}, MORE));  // next to pause and kill
   assert.ok(t.shown(".pause") && t.shown(".kill"));
   assert.deepEqual(more(t), [".break"]);
-  // Unavailable: no break length set.
+  // An unavailable button is not offered.
   await t.set(idleStates({ ...MORE, "button.arcade_start_break": s("unavailable") }));
   assert.deepEqual(more(t), []);
   await t.set(idleStates({ ...MORE, ...lockedFor("limit"), "button.arcade_reset_playtime_today": s("unavailable") }));
@@ -458,11 +459,11 @@ test("more play: each press says what it did", async () => {
   const t = await mount(idleStates({ ...MORE, ...lockedFor("break", "2026-03-02T15:30:00+01:00") }), { admin: true });
   t.$(".block").click();
   await flush();
-  assert.deepEqual(t.toasts, ["New block: unlocked"]);
+  assert.deepEqual(t.toasts, ["Break over: unlocked"]);
   await t.set(idleStates({ ...MORE, ...lockedFor("limit") }));
   t.$(".today").click();
   await flush();
-  assert.deepEqual(t.toasts, ["New block: unlocked", "Today's playtime reset"]);
+  assert.deepEqual(t.toasts, ["Break over: unlocked", "Today's playtime reset"]);
   assert.deepEqual(t.sent(), [
     ["button", "press", { entity_id: "button.arcade_new_play_block" }],
     ["button", "press", { entity_id: "button.arcade_reset_playtime_today" }],
@@ -503,6 +504,15 @@ test("a break: the toast says until when, once the lock does", async () => {
   await flush();
   await t.set(inBreak);
   assert.equal(t.toasts.length, 2);
+  // No Break length: a break with no end.
+  await t.set(idleStates(MORE));
+  t.services(() => Promise.resolve());
+  t.$(".break").click();
+  await flush();
+  await t.set(idleStates({ ...MORE, ...lockedFor("break") }));
+  assert.equal(t.toasts[2], "Break started, until END BREAK");
+  assert.equal(t.text(".banner .note"), "BREAK UNTIL END BREAK");
+  assert.deepEqual(more(t), [".block"]);
 });
 
 // --- browsing ---------------------------------------------------------
