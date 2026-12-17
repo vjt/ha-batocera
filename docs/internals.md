@@ -51,8 +51,9 @@ flowchart LR
   works it out, at every message of the box and every minute, from the
   sessions it keeps (see Play statistics), the running one, the two numbers
   and the time. A break started by hand is: its end is kept with the
-  limits, and the block counts the play after it only. While locked Home
-  Assistant knows when the lock ends, and looks again at that instant.
+  limits, or that it has none (no Break length: it lasts until End break),
+  and the block counts the play after it only. While locked Home Assistant
+  knows when the lock ends, if it does, and looks again at that instant.
 - What the box says, the warning before a stop and the stop, is a sentence
   Home Assistant has the text-to-speech engine of its options make as an
   MP3, and publishes on `say` after `lock` and `cmd`. The daemon gives it to

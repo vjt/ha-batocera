@@ -224,29 +224,31 @@ Assistant decides, the box obeys:
   are allowed again, to the minute: the end of the break, then midnight if
   today's limit is used up, then the window's next opening if it is closed
   by then. So a break that would end after the window closed says the next
-  opening. Under the manual lock there is no `until`. The lock lifts at
-  that time, and in a break the page says BREAK UNTIL 15:30.
+  opening. Under the manual lock, and in a break with no end, there is no
+  `until`. The lock lifts at that time, and in a break the page says BREAK
+  UNTIL 15:30.
 
 When "allowed until" is earlier than "allowed from", the window spans
 midnight; when they are equal, there is no window.
 
 Three buttons change the lock by hand, and they too take an admin:
 
-- "Start break" starts a break now, as long as "Break" says; it is
-  unavailable while that is 0. The running game is stopped as at the end
-  of a block, the lock says until when and lifts then, and the play before
-  the break's end counts for no block.
-- "New play block" ends the break, earned or started by hand, and starts
-  the play in a row over from now, a running game included.
+- "Start break" starts a break now, as long as "Break" says: the lock says
+  until when and lifts then, and the play before the break's end counts
+  for no block. While "Break" is 0 the break has no end: it lasts until
+  "End break", and the page says BREAK UNTIL END BREAK. Either way the
+  running game is stopped as at the end of a block.
+- "End break" ends the break, earned or started by hand, and starts the
+  play in a row over from now, a running game included.
 - "Reset playtime today" starts today's playtime over from now; a break
   stays as it is.
 
 The sessions stay in the statistics as they were. The page shows admins,
-at its top, the one that changes the lock: NEW BLOCK in a break, RESET
+at its top, the one that changes the lock: END BREAK in a break, RESET
 TODAY at the daily limit, START BREAK while unlocked; none under the
 manual lock or outside the window, which none of them would lift. A press
-done says so in a toast: "New block: unlocked", "Today's playtime reset",
-"Break started, until 15:30".
+done says so in a toast: "Break over: unlocked", "Today's playtime reset",
+"Break started, until 15:30" (or "until END BREAK").
 
 ### Said from the TV
 
@@ -257,15 +259,15 @@ English, over the game's sound:
 | When | What |
 |------|------|
 | the warning | "10 minutes left. Then it is time for a break of 2 hours." Before the daily limit, "Then no more games today."; before the window closes, "Then it is time to stop." |
-| the running game is stopped | "Time is up. 2 hours of break now. You can play again at 3 30." At the daily limit, "That's all for today. You can play again tomorrow." |
+| the running game is stopped | "Time is up. 2 hours of break now. You can play again at 3 30." At the daily limit, "That's all for today. You can play again tomorrow."; in a break with no end, "Time is up. A break now." |
 | a game is launched while locked | "No games now. You can play again at 3 30." |
 
 The time is the lock's `until`, "tomorrow" when it is on a later day; the
-manual lock names none. Any text-to-speech engine of your Home Assistant
-does; "Voice language" and "Voice name" are for engines with several, as
-the engine names them. Home Assistant makes the audio and the daemon plays
-it on the box's audio output, so it is heard while the TV shows the box.
-Without a voice, the default, nothing is said. A daemon from before this
+manual lock and a break with no end name none. Any text-to-speech engine
+of your Home Assistant does; "Voice language" and "Voice name" are for
+engines with several, as the engine names them. Home Assistant makes the
+audio and the daemon plays it on the box's audio output, so it is heard
+while the TV shows the box. Without a voice, the default, nothing is said. A daemon from before this
 does not listen and stays silent: Home Assistant updates the ones it
 installed, the others run `get.sh` again.
 
@@ -306,8 +308,8 @@ For a box named "Arcade":
 | `number.arcade_warning` | minutes before a stop at which the warning comes, 5 by default, 0 = none |
 | `time.arcade_allowed_from`, `time.arcade_allowed_until` | the window in which games are allowed |
 | `switch.arcade_manual_lock` | locks the box until turned off |
-| `button.arcade_start_break` | starts a break now, as long as `number.arcade_break` says; unavailable while that is 0 |
-| `button.arcade_new_play_block` | ends the break, earned or started by hand: the play in a row counts from now |
+| `button.arcade_start_break` | starts a break now, as long as `number.arcade_break` says; while that is 0, one with no end, until End break |
+| `button.arcade_new_play_block` (`button.arcade_end_break` on a box added from 0.13.1 on) | End break: ends the break, earned or started by hand; the play in a row counts from now |
 | `button.arcade_reset_playtime_today` | today's playtime counts from now |
 | `binary_sensor.arcade_locked` | on while games are not allowed; attributes `reason`: `manual`, `window`, `limit` or `break`, and `until`: when they are allowed again |
 
