@@ -51,6 +51,7 @@ RESEND_STOP = timedelta(minutes=1)
 CATALOG_MAX = 32 * 1024 * 1024  # never inflate a catalog message beyond this
 LOGO_MAX = 256 * 1024  # system logos bigger than this are ignored
 GAME_ID = re.compile(r"^[0-9a-f]{12}$")
+PICTURE_ID = re.compile(r"^[0-9a-f]{12}$")  # of a folder's picture: a file name in the cover cache
 SYSTEM_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 FAVOURITE, HAS_COVER = 1, 2  # row flags, as the daemon sets them
 WAKE_ON = re.compile(r"^[a-z]{0,16}$")  # ethtool's Wake-on letters ("g": magic packet)
@@ -194,6 +195,18 @@ def _folder(value: Any) -> str:
     return "/".join(p for p in value.split("/") if p not in ("", ".", ".."))
 
 
+def _folder_art(value: Any) -> dict[str, str]:
+    """An index entry's "folders": folder -> the id of its picture. What is
+    not a folder and an id is left out; older daemons send none."""
+    if not isinstance(value, dict):
+        return {}
+    return {
+        folder: picture
+        for name, picture in value.items()
+        if isinstance(picture, str) and PICTURE_ID.match(picture) and (folder := _folder(name))
+    }
+
+
 def _load_json(payload: bytes) -> Any:
     """JSON, gzip-compressed or not."""
     if payload[:2] == b"\x1f\x8b":
@@ -331,6 +344,8 @@ class Box:
         self.games: dict[str, Game] = {}
         self.logos: dict[str, bytes] = {}  # system name -> contained_logo()
         self.logo_ids: dict[str, str] = {}  # system name -> hash of its logo
+        # system name -> folder -> id of its picture, as the index says.
+        self.folder_art: dict[str, dict[str, str]] = {}
         self.covers: Any = None  # a covers.CoverCache, set up with the entry
         self.game_info: Any = None  # an info.InfoCache, likewise
 
@@ -565,6 +580,7 @@ class Box:
                     for e in entries
                     if isinstance(e, dict) and SYSTEM_NAME.match(str(e.get("name", "")))
                 ]
+                self.folder_art = {e["name"]: _folder_art(e.get("folders")) for e in self.systems}
                 self.catalog_hash = hashlib.sha256(payload).hexdigest()[:12] if payload else None
             elif part.startswith("system/"):
                 name = part.removeprefix("system/")

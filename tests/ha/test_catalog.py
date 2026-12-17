@@ -650,6 +650,117 @@ async def test_cover_errors(hass, mqtt_mock, setup, daemon):
     assert len(daemon.requests) == 3
 
 
+PICTURES = {"Fighter": "f19473a0c5d1", "Extra": "e0aa11bb22cc", "Extra/Demos": "d3d3d3d3d3d3",
+            "Quiz: Trivia": "9a8b7c6d5e4f"}
+# What is not a folder and an id is left out.
+BAD_PICTURES = {"Shooter - Vertical": "../../secrets", "": "0123456789ab", "..": "0123456789ab",
+                "Nope": 7}
+
+
+async def publish_pictures(hass, pictures=PICTURES):
+    index = INDEX + [{**MAME_INDEX[0], "folders": {**pictures, **BAD_PICTURES}}]
+    await publish_catalog(hass, index=index, rows={**ROWS, "mame": MAME_ROWS})
+
+
+def proxy(content_id):
+    return f"/api/media_player_proxy/media_player.arcade/browse_media/game/{content_id}?token="
+
+
+async def test_folder_pictures(hass, mqtt_mock, setup, daemon, hass_ws_client, hass_client):
+    await publish_pictures(hass)
+    fire(hass, "availability", "online")
+    await hass.async_block_till_done()
+    box = setup.runtime_data
+    assert box.folder_art == {"megadrive": {}, "snes": {}, "mame": PICTURES}
+    ws = await hass_ws_client(hass)
+    top = {c["title"]: c for c in (await browse(hass, ws, "system:mame"))["result"]["children"]}
+    # A folder with a picture on the box: through the proxy, named by the
+    # picture's id. One without, and a game without a cover: nothing.
+    assert top["Fighter"]["thumbnail"].startswith(proxy("dir:mame:Fighter"))
+    assert "media_image_id=f19473a0c5d1" in top["Fighter"]["thumbnail"]
+    assert "media_image_id=9a8b7c6d5e4f" in top["Quiz: Trivia"]["thumbnail"]
+    assert top["Shooter - Vertical"]["thumbnail"] is None
+    assert top["Galaxian"]["thumbnail"] is None
+    [demos] = (await browse(hass, ws, "dir:mame:Extra"))["result"]["children"]
+    assert "media_image_id=d3d3d3d3d3d3" in demos["thumbnail"]
+
+    daemon.answers["cover"] = {"ok": True, "jpeg": base64.b64encode(JPEG).decode()}
+    client = await hass_client()
+    for folder, url in (("Extra/Demos", demos["thumbnail"]),
+                        ("Quiz: Trivia", top["Quiz: Trivia"]["thumbnail"])):
+        response = await client.get(url)
+        assert (response.status, response.content_type) == (200, "image/jpeg")
+        assert await response.read() == JPEG
+        # The box is asked by the folder's name: its files are its own.
+        req = {k: v for k, v in daemon.requests[-1].items() if k != "id"}
+        assert req == {"op": "cover", "system": "mame", "folder": folder}
+
+    # Again: from memory. After a restart: from disk. Never asked twice.
+    assert await (await client.get(demos["thumbnail"])).read() == JPEG
+    box.covers._memory.clear()
+    assert await (await client.get(demos["thumbnail"])).read() == JPEG
+    assert len(daemon.requests) == 2
+    path = Path(hass.config.cache_path("batocera", setup.entry_id)) / "dir-d3d3d3d3d3d3.jpg"
+    assert path.read_bytes() == JPEG
+
+    # No picture on the box, a folder it does not have: 404 without asking.
+    for cid in ("dir:mame:Shooter - Vertical", "dir:mame:Nope", "dir:snes:Fighter", "dir:mame:"):
+        assert (await client.get(proxy(cid) + "x")).status == 404, cid
+    assert len(daemon.requests) == 2
+
+
+async def test_a_new_folder_picture_is_asked_again(
+    hass, mqtt_mock, setup, daemon, hass_ws_client, hass_client
+):
+    await publish_pictures(hass)
+    fire(hass, "availability", "online")
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+    client = await hass_client()
+    catalog = hass.states.get("media_player.arcade").attributes["catalog"]
+
+    async def fighter():
+        top = (await browse(hass, ws, "system:mame"))["result"]["children"]
+        return next(c["thumbnail"] for c in top if c["title"] == "Fighter")
+
+    daemon.answers["cover"] = {"ok": True, "jpeg": base64.b64encode(JPEG).decode()}
+    old = await fighter()
+    assert await (await client.get(old)).read() == JPEG
+    # The box made the picture anew: a new id in the index. The page reads
+    # the catalog again, the URL is another, and the week-long copy of the
+    # old picture is not served for it.
+    new_jpeg = JPEG + b", made anew"
+    daemon.answers["cover"] = {"ok": True, "jpeg": base64.b64encode(new_jpeg).decode()}
+    await publish_pictures(hass, {**PICTURES, "Fighter": "0f0f0f0f0f0f"})
+    assert hass.states.get("media_player.arcade").attributes["catalog"] != catalog
+    new = await fighter()
+    assert "media_image_id=0f0f0f0f0f0f" in new and "media_image_id=0f0f0f0f0f0f" not in old
+    assert await (await client.get(new)).read() == new_jpeg
+    assert await (await client.get(old)).read() == new_jpeg  # whatever the URL says
+    assert len(daemon.requests) == 2
+    # The others are the same pictures: not asked again.
+    box = setup.runtime_data
+    assert await box.covers.async_get_folder("mame", "Fighter", "0f0f0f0f0f0f") == new_jpeg
+    assert len(daemon.requests) == 2
+
+
+async def test_folder_picture_errors(hass, mqtt_mock, setup, daemon):
+    await publish_pictures(hass)
+    covers = setup.runtime_data.covers
+    assert await covers.async_get_folder("mame", "Fighter", "f19473a0c5d1") is None  # offline
+    assert daemon.requests == []
+    fire(hass, "availability", "online")
+    await hass.async_block_till_done()
+    daemon.answers["cover"] = {"ok": False, "error": "no_cover"}  # gone since the catalog
+    assert await covers.async_get_folder("mame", "Fighter", "f19473a0c5d1") is None
+    daemon.answers["cover"] = {"ok": True, "jpeg": base64.b64encode(JPEG).decode()}
+    results = await asyncio.gather(
+        *(covers.async_get_folder("mame", "Fighter", "f19473a0c5d1") for _ in range(5))
+    )
+    assert results == [JPEG] * 5  # fetched once while asked many times
+    assert len(daemon.requests) == 2
+
+
 INFO = {"desc": "Sonic runs fast.\nDr. Robotnik waits.", "developer": "Sonic Team",
         "publisher": "Sega", "gametime": 4321}
 
