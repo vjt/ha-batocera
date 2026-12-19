@@ -314,22 +314,26 @@ What it needs:
 - `libopus` and a Wayland compositor with the layer shell, which Batocera
   ships.
 
-To turn it on, enable the four entities of the box (`switch.arcade_microphone`
-and the three below, disabled until enabled), pick the pads in "Listening
-pads" in the integration's options, and turn Microphone on. The options offer
+To turn it on, enable the four entities of the box, disabled until enabled
+(`switch.arcade_microphone`, `number.arcade_yell_threshold`,
+`sensor.arcade_yells_today` and `button.arcade_reset_yells`, under
+[Entities](#entities)), pick the pads in "Listening pads" in the
+integration's options, and turn Microphone on. The options offer
 the DualSense pads the box has seen, and have no "Listening pads" before the
 first: connect the DualSense over Bluetooth, and the box lists it within a
 minute.
+
 Deleting the box from the integration turns its microphone off; while Home
 Assistant is down or the entry disabled, the box keeps listening.
+Microphone, the threshold and Reset yells take an admin, as the limits do.
 
 `number.arcade_yell_threshold` sets the loudness in dBFS, from -40 to -10,
 -25 by default; lower is more sensitive. It is a yell when 8 of the last 12
 seconds are above it. After a yell the box is deaf for 30 seconds, and
 while it speaks.
 
-A pad whose hidraw node another program reads does not listen: its state in
-`mic_state` is `busy`.
+A pad whose hidraw node another program reads does not listen: its `state`
+in the `pads` attribute of `switch.arcade_microphone` is `busy`.
 
 **Audio never leaves the box, and is not stored on it.** Only loudness
 numbers leave the reader, and `ha-batocera-mic.log` holds one line of them a
@@ -372,7 +376,7 @@ For a box named "Arcade":
 | `button.arcade_start_break` | starts a break now, as long as `number.arcade_break` says; while that is 0, one with no end, until End break |
 | `button.arcade_new_play_block` (`button.arcade_end_break` on a box added from 0.13.1 on) | End break: ends the break, earned or started by hand; the play in a row counts from now |
 | `button.arcade_reset_playtime_today` | today's playtime counts from now |
-| `switch.arcade_microphone` | listens for yells through the pads picked in the options; disabled until enabled |
+| `switch.arcade_microphone` | listens for yells through the pads picked in the options; attributes `pads`: each picked pad's `id`, `name`, `battery` and `state` (as in [`mic_state`](docs/internals.md#mqtt-topics), `absent` when the box does not list it), `state`: `listening` while every picked pad listens, else the state of the first that does not, `off` while the switch is off, no pad is picked or the box is away, `battery`: the lowest of the picked pads, `driver`: `ok` or `stock`; disabled until enabled |
 | `number.arcade_yell_threshold` | the loudness of a yell, -40 to -10 dBFS, -25 by default; disabled until enabled |
 | `sensor.arcade_yells_today` | the yells heard since local midnight; attribute `last`: when the latest was heard; disabled until enabled |
 | `button.arcade_reset_yells` | today's yells start over from zero; disabled until enabled |
@@ -427,7 +431,7 @@ restrict it. The installer points out the same, and `es_web_notifier`
   reports.
 - **The microphone's state is shown, not enforced.** A pad muted, moved
   away or switched off hears nothing, and the box does not say so beyond
-  the pad's `state`.
+  the pad's `state` in the attributes of `switch.arcade_microphone`.
 - **A yell with Home Assistant away.** The box draws the triangle and
   publishes the yell; nobody is there to count it or fire the event, and
   it is not kept for later.
