@@ -930,6 +930,18 @@ class MicTest(MicCase):
         self.assertEqual(self.readers.nodes, [self.node(2), self.node(5)])
         self.assertEqual(self.state_of(), "listening")
 
+    def test_off_ends_the_reader_of_a_pad_already_gone(self):
+        reader = self.listen()
+        shutil.rmtree(self.hidraw / "hidraw2")  # gone, and its reader has not said so yet
+        with self.assertLogs(hb.log, "INFO") as logs:
+            self.d.on_mqtt("batocera/test/mic (null)")
+        self.assertEqual(logs.output, [f"INFO:ha-batocera:reader of {GREY} ended (absent): rc 0"])
+        reader.terminate.assert_called_once()
+        self.assertEqual(self.d.readers, {})
+        self.assertEqual(self.param.read_text(), "N\n")
+        with self.assertNoLogs(hb.log):
+            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 0"))  # its last line, queued meanwhile
+
     def test_another_reader_of_the_hidraw_ends_ours(self):
         first = self.listen()
         self.holder(4242, self.node(2))  # its own reader

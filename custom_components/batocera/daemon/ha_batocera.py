@@ -1351,7 +1351,7 @@ class Daemon:
         """Match the readers to the pads: one per pad Home Assistant names
         that is connected, while the driver is proven to ignore the
         microphone's reports and no other process reads the pad. mic_state
-        says how each pad connected or named is, when that changed. Again
+        says how each pad connected, named or read is, when that changed. Again
         every MIC_SCAN s while pads are named (an emulator opens a pad late),
         else every PADS_EVERY s, for the pads and their batteries."""
         named = set(self.mic["pads"]) if self.mic else set()
@@ -1369,7 +1369,9 @@ class Daemon:
         holders = (hidraw_holders(self.proc, self.dev) if driver == "ok" and named & found.keys()
                    else {})
         report = []
-        for pad in sorted(named | found.keys()):
+        # The readers' pads too: a pad gone from sysfs before its reader
+        # said so is absent, and its reader ended, whatever mic says.
+        for pad in sorted(named | found.keys() | self.readers.keys()):
             there, reader = found.get(pad), self.readers.get(pad)
             failed_at = self.failed.get(pad)
             if there is None:
