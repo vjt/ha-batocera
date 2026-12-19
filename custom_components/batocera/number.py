@@ -1,5 +1,6 @@
 """The minutes of a Batocera box's limits: the daily limit, the play block
-and its break, and how long before a stop the warning comes."""
+and its break, and how long before a stop the warning comes; and the level
+of a yell."""
 
 from __future__ import annotations
 
@@ -26,7 +27,11 @@ async def async_setup_entry(
     entry: BatoceraConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    async_add_entities([Minutes(entry.runtime_data, *minutes) for minutes in MINUTES])
+    box = entry.runtime_data
+    async_add_entities(
+        [Minutes(box, *minutes) for minutes in MINUTES]
+        + [YellThreshold(box, "yell_threshold", "Yell threshold")]
+    )
 
 
 class Minutes(BatoceraEntity, NumberEntity):
@@ -50,3 +55,23 @@ class Minutes(BatoceraEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         await self.box.async_check_admin(self._context)
         self.box.set_option(self.key, int(value))
+
+
+class YellThreshold(BatoceraEntity, NumberEntity):
+    """The loudness, in dBFS, a reading of the pads' microphones must pass to count as a yell."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
+    _attr_mode = NumberMode.SLIDER
+    _attr_native_min_value = -40
+    _attr_native_max_value = -10
+    _attr_native_step = 1
+    _attr_native_unit_of_measurement = "dBFS"
+
+    @property
+    def native_value(self) -> float:
+        return self.box.yell_threshold
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self.box.async_check_admin(self._context)
+        self.box.set_option("yell_threshold", int(value))

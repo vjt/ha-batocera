@@ -11,6 +11,7 @@ import voluptuous as vol
 from homeassistant.components.hassio import AddonError, AddonManager
 from homeassistant.config_entries import (
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlow,
@@ -34,6 +35,7 @@ from homeassistant.util import slugify
 from . import installer, mqtt_setup
 from .const import (
     CONF_CONTROL_USERS,
+    CONF_MIC_PADS,
     CONF_MQTT_LOGIN,
     CONF_TOPIC,
     CONF_VOICE,
@@ -291,23 +293,45 @@ def _voice_options(fields: Mapping[str, Any]) -> dict[str, str]:
 
 class BatoceraOptionsFlow(OptionsFlow):
     """Who may launch, pause and stop games, and power the box on and off,
-    besides admins; the voice that speaks on the box; under Advanced, where
-    to wake the box."""
+    besides admins; the voice that speaks on the box; the pads that listen;
+    under Advanced, where to wake the box."""
+
+    def _pad_options(self, picked: list[str]) -> list[SelectOptionDict]:
+        """The pads the box reports, and those picked that it no longer lists."""
+        box = (
+            self.config_entry.runtime_data
+            if self.config_entry.state is ConfigEntryState.LOADED
+            else None
+        )
+        reported = ((box.mic_state if box else None) or {}).get("pads", [])
+        names = {pad["id"]: pad["name"] for pad in reported}
+        names |= {pad_id: "" for pad_id in picked if pad_id not in names}
+        return [
+            SelectOptionDict(value=pad_id, label=f"{name} ({pad_id})" if name else pad_id)
+            for pad_id, name in sorted(names.items())
+        ]
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         options = self.config_entry.options
         picked = options.get(CONF_CONTROL_USERS, [])
         voice = _voice_options(options)
+        pads = list(options.get(CONF_MIC_PADS, []))
         wake = {k: options[k] for k in (CONF_WAKE_MAC, CONF_WAKE_BROADCAST) if k in options}
         if user_input is not None:
             picked = user_input.get(CONF_CONTROL_USERS, [])
             voice = _voice_options(user_input)
+            pads = user_input.get(CONF_MIC_PADS, [])
             wake = dict(user_input.get(ADVANCED, {}))
             checked, error = _wake_options(wake)
             if error is None:
                 return self.async_create_entry(
-                    data={CONF_CONTROL_USERS: picked, **voice, **checked}
+                    data={
+                        CONF_CONTROL_USERS: picked,
+                        **({CONF_MIC_PADS: pads} if pads else {}),
+                        **voice,
+                        **checked,
+                    }
                 )
             errors["base"] = error
         users = [
@@ -317,6 +341,7 @@ class BatoceraOptionsFlow(OptionsFlow):
         ]
         ids = {u.id for u in users}
         current = [i for i in picked if i in ids]
+        pad_options = self._pad_options(pads)
         schema = vol.Schema(
             {
                 vol.Optional(CONF_CONTROL_USERS, default=current): SelectSelector(
@@ -331,6 +356,15 @@ class BatoceraOptionsFlow(OptionsFlow):
                 vol.Optional(CONF_VOICE): EntitySelector(EntitySelectorConfig(domain="tts")),
                 vol.Optional(CONF_VOICE_LANGUAGE): str,
                 vol.Optional(CONF_VOICE_NAME): str,
+                **(
+                    {
+                        vol.Optional(CONF_MIC_PADS): SelectSelector(
+                            SelectSelectorConfig(options=pad_options, multiple=True)
+                        )
+                    }
+                    if pad_options
+                    else {}
+                ),
                 # Optional: what calls the flow without it sets no override.
                 vol.Optional(ADVANCED, default={}): section(
                     WAKE_SCHEMA, {"collapsed": not (wake or errors)}
@@ -339,6 +373,6 @@ class BatoceraOptionsFlow(OptionsFlow):
         )
         return self.async_show_form(
             step_id="init",
-            data_schema=self.add_suggested_values_to_schema(schema, {**voice, ADVANCED: wake}),
+            data_schema=self.add_suggested_values_to_schema(schema, {**voice, CONF_MIC_PADS: pads, ADVANCED: wake}),
             errors=errors,
         )

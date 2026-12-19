@@ -36,6 +36,7 @@ async def async_setup_entry(
             StartBreakButton(box, "start_break", "Start break"),
             NewBlockButton(box, "new_block", "End break"),
             ResetPlaytimeButton(box, "reset_playtime", "Reset playtime today"),
+            ResetYellsButton(box, "reset_yells", "Reset yells"),
         ]
     )
 
@@ -128,3 +129,14 @@ class ResetPlaytimeButton(BatoceraEntity, ButtonEntity):
     async def async_press(self) -> None:
         await self.box.async_check_admin(self._context)
         self.box.reset_playtime()
+
+
+class ResetYellsButton(BatoceraEntity, ButtonEntity):
+    """Today's yells start over from zero."""
+
+    _attr_icon = "mdi:account-voice-off"
+    _attr_entity_registry_enabled_default = False
+
+    async def async_press(self) -> None:
+        await self.box.async_check_admin(self._context)
+        self.box.reset_yells()

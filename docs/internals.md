@@ -308,6 +308,9 @@ All under `batocera/<device>/` (the prefix is set by `topic_prefix` and
 | `mic_state` | yes | box | JSON: `driver` (`ok` / `stock`), `opus` (whether `libopus` loads), `pads`: a list of `id`, `name`, `battery` (percent, or `null`), `state` |
 | `yell` | no | box | JSON: `at` (ISO 8601 UTC), `pad`, `levels` (the window's readings in dBFS, `null` for silence), `threshold` |
 
+Home Assistant mirrors `mic` as it does `lock`: it publishes it, retained,
+from the Microphone switch, the threshold and the pads of its options.
+
 An empty retained message clears the topic. When a game ends, `last_session`
 is published before `state` turns `idle`.
 

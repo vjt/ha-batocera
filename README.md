@@ -70,6 +70,11 @@ own count, with the years before.
   <img src="docs/page-recent.jpg" width="300" alt="The Batocera page on a phone: the 50 recently played games, the one playing now marked; one title blurred">
 </p>
 
+### The microphone
+
+- **A yell warning**: a pad's microphone hears a sustained yell, the TV
+  shows a triangle, Home Assistant counts it and fires `batocera_yell`.
+
 ### Stop, pause, power, limits
 
 - **Stop and pause**: stop quits the game the way the exit hotkey does, so
@@ -291,6 +296,65 @@ automation:
 Different limits on different days are an automation that sets
 `number.<box>_daily_limit` (or the window, or the block) at midnight.
 
+### The microphone
+
+Watch mode listens, through a DualSense's microphone, for a sustained loud
+noise: a yell. When it hears one, a warning triangle shows on the TV for 6
+seconds, Home Assistant counts it, and fires the event `batocera_yell`.
+There is no voice and no stop yet: it warns, it does not act.
+
+What it needs:
+
+- a DualSense on Bluetooth, lying near the players;
+- a kernel whose `hid-playstation` ignores the DualSense's microphone
+  reports. No Batocera release has one yet; the patch is at
+  [vjt/dualsense-mic](https://github.com/vjt/dualsense-mic). Under the stock
+  driver the box does not turn the microphone on, and Home Assistant shows
+  the Repair "the microphone stays off";
+- `libopus` and a Wayland compositor with the layer shell, which Batocera
+  ships.
+
+To turn it on, enable the four entities of the box, disabled until enabled
+(`switch.arcade_microphone`, `number.arcade_yell_threshold`,
+`sensor.arcade_yells_today` and `button.arcade_reset_yells`, under
+[Entities](#entities)), pick the pads in "Listening pads" in the
+integration's options, and turn Microphone on. The options offer
+the DualSense pads the box has seen, and have no "Listening pads" before the
+first: connect the DualSense over Bluetooth, and the box lists it within a
+minute.
+
+Deleting the box from the integration turns its microphone off; while Home
+Assistant is down or the entry disabled, the box keeps listening.
+Microphone, the threshold and Reset yells take an admin, as the limits do.
+
+`number.arcade_yell_threshold` sets the loudness in dBFS, from -40 to -10,
+-25 by default; lower is more sensitive. It is a yell when 8 of the last 12
+seconds are above it. After a yell the box is deaf for 30 seconds, and
+while it speaks.
+
+A pad whose hidraw node another program reads does not listen: its `state`
+in the `pads` attribute of `switch.arcade_microphone` is `busy`.
+
+**Audio never leaves the box, and is not stored on it.** Only loudness
+numbers leave the reader, and `ha-batocera-mic.log` holds one line of them a
+second.
+
+The event carries `entry_id`, `name`, `action` (`detected`), `count` (the
+yells of today), `pad`, `levels` (the last readings in dBFS, `null` for
+silence) and `threshold`:
+
+```yaml
+automation:
+  - alias: Batocera, someone yells
+    triggers:
+      - trigger: event
+        event_type: batocera_yell
+    actions:
+      - action: notify.mobile_app_phone
+        data:
+          message: "{{ trigger.event.data.name }}: yell number {{ trigger.event.data.count }}."
+```
+
 ## Entities
 
 For a box named "Arcade":
@@ -312,6 +376,10 @@ For a box named "Arcade":
 | `button.arcade_start_break` | starts a break now, as long as `number.arcade_break` says; while that is 0, one with no end, until End break |
 | `button.arcade_new_play_block` (`button.arcade_end_break` on a box added from 0.13.1 on) | End break: ends the break, earned or started by hand; the play in a row counts from now |
 | `button.arcade_reset_playtime_today` | today's playtime counts from now |
+| `switch.arcade_microphone` | listens for yells through the pads picked in the options; attributes `pads`: each picked pad's `id`, `name`, `battery` and `state` (as in [`mic_state`](docs/internals.md#mqtt-topics), `absent` when the box does not list it), `state`: `listening` while every picked pad listens, else the state of the first that does not, `off` while the switch is off, no pad is picked or the box is away, `battery`: the lowest of the picked pads, `driver`: `ok` or `stock`; disabled until enabled |
+| `number.arcade_yell_threshold` | the loudness of a yell, -40 to -10 dBFS, -25 by default; disabled until enabled |
+| `sensor.arcade_yells_today` | the yells heard since local midnight; attribute `last`: when the latest was heard; disabled until enabled |
+| `button.arcade_reset_yells` | today's yells start over from zero; disabled until enabled |
 | `binary_sensor.arcade_locked` | on while games are not allowed; attributes `reason`: `manual`, `window`, `limit` or `break`, and `until`: when they are allowed again |
 
 The entities that mirror the box become unavailable when it is unreachable,
@@ -361,6 +429,12 @@ restrict it. The installer points out the same, and `es_web_notifier`
 - **Microphones.** Only the DualSense (054c:0ce6) on Bluetooth is known to
   work, and only under a `hid_playstation` that ignores the microphone's
   reports.
+- **The microphone's state is shown, not enforced.** A pad muted, moved
+  away or switched off hears nothing, and the box does not say so beyond
+  the pad's `state` in the attributes of `switch.arcade_microphone`.
+- **A yell with Home Assistant away.** The box draws the triangle and
+  publishes the yell; nobody is there to count it or fire the event, and
+  it is not kept for later.
 - **Pause has no feedback.** The pause hotkey toggles and nothing reports
   back: pausing from the pad leaves `paused` wrong until the game ends. Play
   time keeps counting while paused.

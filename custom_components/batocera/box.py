@@ -31,12 +31,14 @@ from homeassistant.util import dt as dt_util
 from . import speech
 from .const import (
     CONF_CONTROL_USERS,
+    CONF_MIC_PADS,
     CONF_TOPIC,
     CONF_VOICE,
     CONF_WAKE_BROADCAST,
     CONF_WAKE_MAC,
     DOMAIN,
     EVENT_WARNING,
+    EVENT_YELL,
 )
 from .stats import Session, SessionLog
 from .wake import LIMITED_BROADCAST, ipv4_address, mac_address
@@ -56,6 +58,13 @@ SYSTEM_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 FAVOURITE, HAS_COVER = 1, 2  # row flags, as the daemon sets them
 WAKE_ON = re.compile(r"^[a-z]{0,16}$")  # ethtool's Wake-on letters ("g": magic packet)
 INTERFACE = re.compile(r"^[\w.:-]{1,15}$")
+# What the daemon listens for: the level a reading must pass (dBFS) by default
+# and, in a window of seconds, how many readings make a yell.
+YELL_THRESHOLD = -25
+YELL_NEED = 8
+YELL_WINDOW = 12
+PAD_STATES = ("listening", "muted", "off", "absent", "busy", "failed")
+PAD_NAME_MAX = 64
 
 
 def _network(text: str) -> dict[str, str] | None:
@@ -77,6 +86,72 @@ def _network(text: str) -> dict[str, str] | None:
         if isinstance(value := report.get(key), str) and WAKE_ON.match(value):
             network[key] = value
     return network
+
+
+def _mic_pad(row: object) -> dict[str, Any] | None:
+    if not isinstance(row, dict) or not (pad_id := mac_address(row.get("id"))):
+        return None
+    name, battery, state = row.get("name"), row.get("battery"), row.get("state")
+    if not isinstance(name, str) or len(name) > PAD_NAME_MAX or state not in PAD_STATES:
+        return None
+    if isinstance(battery, bool) or not isinstance(battery, int) or not 0 <= battery <= 100:
+        battery = None
+    return {"id": pad_id, "name": name, "battery": battery, "state": state}
+
+
+def _mic_state(text: str) -> dict[str, Any] | None:
+    """The daemon's report on the microphones (see docs/internals.md), its
+    fields checked; None when it is not one."""
+    try:
+        report = json.loads(text)
+    except ValueError:
+        return None
+    if (
+        not isinstance(report, dict)
+        or report.get("driver") not in ("ok", "stock")
+        or not isinstance(rows := report.get("pads"), list)
+    ):
+        return None
+    pads = [pad for row in rows if (pad := _mic_pad(row))]
+    return {"driver": report["driver"], "opus": report.get("opus") is True, "pads": pads}
+
+
+# The daemon keeps a window of 60 levels at most (its WINDOW_MAX).
+YELL_LEVELS_MAX = 60
+
+
+def _number(value: object) -> bool:
+    """A JSON number, NaN and the infinities left out (Python's json reads them)."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def _yell(text: str) -> dict[str, Any] | None:
+    """A yell of the daemon (see docs/internals.md), its fields checked and
+    its time parsed; None when it is not one."""
+    try:
+        yell = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(yell, dict):
+        return None
+    at, pad, levels, threshold = (yell.get(k) for k in ("at", "pad", "levels", "threshold"))
+    try:
+        when = dt_util.parse_datetime(at) if isinstance(at, str) else None
+    except ValueError:  # well formed, but no such time
+        return None
+    if when is None or when.tzinfo is None:
+        return None
+    if (
+        not (pad := mac_address(pad))
+        or not isinstance(levels, list)
+        or len(levels) > YELL_LEVELS_MAX
+        or not all(level is None or _number(level) for level in levels)
+        or not _number(threshold)
+    ):
+        return None
+    return {"at": when, "pad": pad, "levels": levels, "threshold": threshold}
 
 
 class BoxError(Exception):
@@ -394,6 +469,16 @@ class Box:
         # since before was caught by the lock, one started after defies it.
         self._locked_since: datetime | None = None
         self._lock_sent: bool | None = None
+        # The microphone: whether the box listens for yells, and the level
+        # that counts. mic_state is what the box reports, None until it does.
+        self.mic_on = False
+        self.yell_threshold = YELL_THRESHOLD
+        self.mic_state: dict[str, Any] | None = None
+        # The yells heard today, and the time of the last one heard.
+        self.yell_count = 0
+        self.yell_last: datetime | None = None
+        self.yell_pad: str | None = None
+        self._mic_sent = ""
         self._stop_sent: datetime | None = None
         self._warned: datetime | None = None
         self._listeners: list[Callable[[], None]] = []
@@ -407,6 +492,12 @@ class Box:
             self.allowed_from = time.fromisoformat(data["allowed_from"])
             self.allowed_until = time.fromisoformat(data["allowed_until"])
             self.manual_lock = data["manual_lock"]
+            self.mic_on = data.get("mic_on", False)  # older stores have none
+            self.yell_threshold = data.get("yell_threshold", YELL_THRESHOLD)
+            self.yell_count = data.get("yell_count", 0)  # older stores have none
+            if data.get("yell_last"):
+                self.yell_last = dt_util.parse_datetime(data["yell_last"])
+            self.yell_pad = data.get("yell_pad")
             for key in ("play_block", "play_break", "warn_before"):
                 setattr(self, key, data.get(key, getattr(self, key)))  # older stores have none
             if data.get("warned"):
@@ -547,12 +638,48 @@ class Box:
         elif leaf == "lock":  # our own retained message
             self._lock_sent = text == "ON"
             return
+        elif leaf == "mic":  # likewise
+            self._mic_sent = text
+            return
+        elif leaf == "mic_state":
+            self.mic_state = _mic_state(text)
+        elif leaf == "yell":
+            self._on_yell(text)
+            return
         else:
             return
         if self._offline and self.state == "playing":
             # Retained, whatever their order: a game the box is not there
             # to play, or no longer.
             self._cut = True
+        self._update()
+
+    def _on_yell(self, text: str) -> None:
+        """A yell the box heard: counted and fired as an event, while the
+        microphone is on. A malformed one, one delivered again (the same time
+        and pad as the last counted) and one heard with the microphone off are
+        dropped."""
+        if not self.mic_on or (yell := _yell(text)) is None:
+            return
+        at = yell["at"]
+        if (at, yell["pad"]) == (self.yell_last, self.yell_pad):
+            return
+        self._roll_day()
+        self.yell_count += 1
+        self.yell_last, self.yell_pad = at, yell["pad"]
+        self._save()
+        self.hass.bus.async_fire(
+            EVENT_YELL,
+            {
+                "entry_id": self.entry_id,
+                "name": self.name,
+                "action": "detected",
+                "count": self.yell_count,
+                "pad": yell["pad"],
+                "levels": yell["levels"],
+                "threshold": yell["threshold"],
+            },
+        )
         self._update()
 
     @callback
@@ -772,8 +899,19 @@ class Box:
 
     def _roll_day(self) -> None:
         if (today := dt_util.now().date()) != self.day:
-            self.day, self.played = today, 0.0
+            self.day, self.played, self.yell_count = today, 0.0, 0
             self._save()
+
+    def yells_today(self) -> int:
+        return self.yell_count if self.day == dt_util.now().date() else 0
+
+    def reset_yells(self) -> None:
+        """Today's yells from zero; the last one stays, so one delivered again
+        is not counted."""
+        self._roll_day()
+        self.yell_count = 0
+        self._save()
+        self._update()
 
     def playtime(self) -> float:
         """Seconds played today, the running session included."""
@@ -793,6 +931,51 @@ class Box:
         setattr(self, name, value)
         self._save()
         self._update()
+
+    # --- the microphone ---------------------------------------------------
+
+    def mic_pads(self) -> list[str]:
+        """The pads picked in the options."""
+        return sorted(self.entry.options.get(CONF_MIC_PADS, []))
+
+    def mic_listening(self) -> list[dict[str, Any]]:
+        """The picked pads as the box reports them; one it does not list is absent."""
+        reported = {pad["id"]: pad for pad in (self.mic_state or {}).get("pads", [])}
+        return [
+            reported.get(pad_id)
+            or {"id": pad_id, "name": "", "battery": None, "state": "absent"}
+            for pad_id in self.mic_pads()
+        ]
+
+    def mic_summary(self) -> str:
+        """listening when every picked pad listens, else the state of the
+        first that does not; off while nothing is asked of the box or it is away."""
+        if not self._mic_payload() or not self.online:
+            return "off"
+        for pad in self.mic_listening():
+            if pad["state"] != "listening":
+                return pad["state"]
+        return "listening"
+
+    def mic_battery(self) -> int | None:
+        """The lowest battery of the picked pads that report one."""
+        levels = [b for pad in self.mic_listening() if (b := pad["battery"]) is not None]
+        return min(levels, default=None)
+
+    def mic_refusal(self) -> str | None:
+        """Why the microphone cannot be turned on: no_daemon or no_pads."""
+        if self.mic_state is None:
+            return "no_daemon"
+        return None if self.mic_pads() else "no_pads"
+
+    def _mic_payload(self) -> str:
+        """What the box is told on mic: empty is off."""
+        if not self.mic_on or not (pads := self.mic_pads()):
+            return ""
+        return json.dumps(
+            {"pads": pads, "threshold": self.yell_threshold, "need": YELL_NEED, "window": YELL_WINDOW},
+            separators=(",", ":"),
+        )
 
     def start_break(self) -> None:
         """A break from now, play_break minutes long; with no length, one
@@ -948,6 +1131,9 @@ class Box:
         if locked != self._lock_sent:
             self._lock_sent = locked
             self._publish("lock", "ON" if locked else "OFF", retain=True)
+        if (mic := self._mic_payload()) != self._mic_sent:
+            self._mic_sent = mic
+            self._publish("mic", mic, retain=True)
 
         if self.state != "playing":
             return
@@ -1008,6 +1194,11 @@ class Box:
             "allowed_from": self.allowed_from.isoformat(),
             "allowed_until": self.allowed_until.isoformat(),
             "manual_lock": self.manual_lock,
+            "mic_on": self.mic_on,
+            "yell_threshold": self.yell_threshold,
+            "yell_count": self.yell_count,
+            "yell_last": self.yell_last.isoformat() if self.yell_last else None,
+            "yell_pad": self.yell_pad,
             "play_block": self.play_block,
             "play_break": self.play_break,
             "warn_before": self.warn_before,
