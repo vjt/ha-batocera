@@ -316,7 +316,10 @@ What it needs:
 
 To turn it on, enable the four entities of the box (`switch.arcade_microphone`
 and the three below, disabled until enabled), pick the pads in "Listening
-pads" in the integration's options, and turn Microphone on.
+pads" in the integration's options, and turn Microphone on. The options offer
+the DualSense pads the box has seen, and have no "Listening pads" before the
+first: connect the DualSense over Bluetooth, and the box lists it within a
+minute.
 Deleting the box from the integration turns its microphone off; while Home
 Assistant is down or the entry disabled, the box keeps listening.
 

@@ -246,7 +246,7 @@
       "message": "{name} has not said it can listen: the ha-batocera daemon on the box is older than that. Update it."
     },
     "mic_no_pads": {
-      "message": "{name} has no pad to listen to: pick the listening pads in the integration's options."
+      "message": "{name} has no pad to listen to: pick the listening pads in the integration's options. They are offered once the box has seen a DualSense: connect one over Bluetooth, and the box lists it within a minute."
     }
   }
 }
