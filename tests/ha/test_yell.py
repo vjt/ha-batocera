@@ -9,6 +9,7 @@ from homeassistant.core import Context
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant_custom_component.common import async_capture_events
 
 from conftest import TOPIC, suggested
 from test_entities import advance, call, fire, published
@@ -17,8 +18,13 @@ GREY, OTHER = "0c:27:56:26:bd:cb", "d4:2f:4b:a5:47:d6"
 MIC = f"{TOPIC}/mic"
 ON = '{"pads":["0c:27:56:26:bd:cb"],"threshold":-25,"need":8,"window":12}'
 NAME = "DualSense Wireless Controller"
-NEW = ("switch.arcade_microphone", "number.arcade_yell_threshold")
-SWITCH, SLIDER = NEW
+NEW = (
+    "switch.arcade_microphone",
+    "number.arcade_yell_threshold",
+    "sensor.arcade_yells_today",
+    "button.arcade_reset_yells",
+)
+SWITCH, SLIDER, YELLS, RESET = NEW
 
 
 async def said(hass, driver="ok", opus=True, **states):
@@ -264,3 +270,189 @@ async def test_a_picked_pad_the_box_no_longer_lists_is_still_offered(hass, mqtt_
 async def test_without_pads_the_options_have_no_such_field(hass, mqtt_mock, setup):
     result = await hass.config_entries.options.async_init(setup.entry_id)
     assert "mic_pads" not in [str(key) for key in result["data_schema"].schema]
+
+
+# --- the yells of today ---------------------------------------------------
+
+
+async def yell(hass, at, pad=GREY, levels=(-15.0,) * 8):
+    payload = {"at": at, "pad": pad, "levels": list(levels), "threshold": -25}
+    fire(hass, "yell", payload if isinstance(payload, str) else json.dumps(payload))
+    await hass.async_block_till_done()
+
+
+async def listening(hass, entry):
+    await said(hass, grey="off")
+    await pick(hass, entry, GREY)
+    await call(hass, "switch", "turn_on", SWITCH)
+
+
+def count(hass):
+    return int(hass.states.get(YELLS).state)
+
+
+async def press_reset(hass, user=None):
+    await hass.services.async_call(
+        "button", "press", {"entity_id": RESET}, blocking=True,
+        context=Context(user_id=user.id if user else None),
+    )
+    await hass.async_block_till_done()
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_a_yell_counts_and_fires_the_event(hass, mqtt_mock, setup):
+    events = async_capture_events(hass, "batocera_yell")
+    await listening(hass, setup)
+    await yell(hass, "2026-03-02T18:00:05+00:00")
+    assert count(hass) == 1
+    assert [e.data for e in events] == [{
+        "entry_id": setup.entry_id, "name": "Arcade", "action": "detected", "count": 1,
+        "pad": GREY, "levels": [-15.0] * 8, "threshold": -25}]
+    assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T18:00:05+00:00"
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_a_yell_seen_twice_counts_once(hass, mqtt_mock, setup):
+    events = async_capture_events(hass, "batocera_yell")
+    await listening(hass, setup)
+    await yell(hass, "2026-03-02T18:00:05+00:00")
+    await yell(hass, "2026-03-02T18:00:05+00:00")
+    assert count(hass) == 1
+    assert len(events) == 1
+    await yell(hass, "2026-03-02T18:00:35+00:00")
+    assert count(hass) == 2
+    assert len(events) == 2
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_with_the_toggle_off_a_yell_is_nothing(hass, mqtt_mock, setup):
+    events = async_capture_events(hass, "batocera_yell")
+    await said(hass, grey="off")
+    await pick(hass, setup, GREY)
+    await yell(hass, "2026-03-02T18:00:05+00:00")
+    assert count(hass) == 0
+    assert not events
+    await call(hass, "switch", "turn_on", SWITCH)
+    await yell(hass, "2026-03-02T18:00:35+00:00")
+    assert count(hass) == 1
+    await call(hass, "switch", "turn_off", SWITCH)
+    await yell(hass, "2026-03-02T18:01:05+00:00")
+    assert count(hass) == 1
+    assert len(events) == 1
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_the_count_starts_over_at_midnight(hass, mqtt_mock, entry, freezer):
+    freezer.move_to("2026-03-02T23:59:30-08:00")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    events = async_capture_events(hass, "batocera_yell")
+    await listening(hass, entry)
+    await yell(hass, "2026-03-03T07:59:31+00:00")
+    await yell(hass, "2026-03-03T07:59:41+00:00")
+    assert count(hass) == 2
+    freezer.move_to("2026-03-03T00:00:20-08:00")  # no time fired: the yell rolls the day
+    await yell(hass, "2026-03-03T08:00:20+00:00")
+    assert count(hass) == 1
+    assert events[-1].data["count"] == 1
+    # And with no yell at all, the clock does it.
+    await advance(hass, freezer, hours=24)
+    assert count(hass) == 0
+    assert hass.states.get(YELLS).attributes["last"] == "2026-03-03T08:00:20+00:00"
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_the_clock_alone_starts_the_count_over(hass, mqtt_mock, entry, freezer):
+    freezer.move_to("2026-03-02T23:59:30-08:00")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await listening(hass, entry)
+    await yell(hass, "2026-03-03T07:59:31+00:00")
+    assert count(hass) == 1
+    await advance(hass, freezer, minutes=1)
+    assert count(hass) == 0
+    assert hass.states.get(YELLS).attributes["last"] == "2026-03-03T07:59:31+00:00"
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_reset_yells(hass, mqtt_mock, setup, hass_admin_user, kid):
+    hass.config_entries.async_update_entry(
+        setup, options={"control_users": [kid.id], "mic_pads": [GREY]}
+    )
+    await said(hass, grey="off")
+    await call(hass, "switch", "turn_on", SWITCH)
+    for second in (5, 15, 25):
+        await yell(hass, f"2026-03-02T18:00:{second:02d}+00:00")
+    assert count(hass) == 3
+    with pytest.raises(Unauthorized):
+        await press_reset(hass, kid)
+    assert count(hass) == 3
+    await press_reset(hass, hass_admin_user)
+    assert count(hass) == 0
+    assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T18:00:25+00:00"
+    await yell(hass, "2026-03-02T18:00:25+00:00")  # the same one again: still nothing
+    assert count(hass) == 0
+
+
+@pytest.mark.parametrize(
+    ("day", "expected"), [("2026-03-02", 3), ("2026-03-01", 0)]
+)
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_the_count_survives_a_restart(hass, mqtt_mock, entry, hass_storage, freezer, day, expected):
+    freezer.move_to("2026-03-02T10:00:00-08:00")
+    hass_storage[f"batocera.{entry.entry_id}"] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": f"batocera.{entry.entry_id}",
+        "data": {
+            "daily_limit": 0,
+            "allowed_from": "00:00:00",
+            "allowed_until": "00:00:00",
+            "manual_lock": False,
+            "day": day,
+            "played": 0.0,
+            "yell_count": 3,
+            "yell_last": "2026-03-02T17:00:00+00:00",
+        },
+    }
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert count(hass) == expected
+    assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T17:00:00+00:00"
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_the_count_is_saved(hass, mqtt_mock, setup, hass_storage, freezer):
+    await listening(hass, setup)
+    await yell(hass, "2026-03-02T18:00:05+00:00")
+    await advance(hass, freezer, seconds=5)
+    data = hass_storage[f"batocera.{setup.entry_id}"]["data"]
+    assert data["yell_count"] == 1
+    assert data["yell_last"] == "2026-03-02T18:00:05+00:00"
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_what_is_no_yell_is_dropped(hass, mqtt_mock, setup):
+    events = async_capture_events(hass, "batocera_yell")
+    await listening(hass, setup)
+    good = {"at": "2026-03-02T18:00:05+00:00", "pad": GREY, "levels": [-15.0], "threshold": -25}
+    for bad in (
+        "not json",
+        "{}",
+        "[]",
+        {**good, "at": "soon"},
+        {**good, "at": "2026-03-02T18:00:05"},
+        {**good, "levels": "loud"},
+        {**good, "levels": [-15.0] * 61},
+        {**good, "levels": ["x"]},
+        {**good, "pad": 3},
+        {**good, "threshold": "low"},
+    ):
+        fire(hass, "yell", bad if isinstance(bad, str) else json.dumps(bad))
+        await hass.async_block_till_done()
+    assert count(hass) == 0
+    assert not events
+    for ok in ({**good, "levels": [None, -15.0]}, {**good, "at": "2026-03-02T18:00:06+00:00", "levels": [-15.0] * 60}):
+        fire(hass, "yell", json.dumps(ok))
+        await hass.async_block_till_done()
+    assert count(hass) == 2
