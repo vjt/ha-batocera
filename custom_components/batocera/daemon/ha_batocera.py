@@ -2,6 +2,8 @@
 """ha-batocera daemon: publish what Batocera is playing to MQTT, obey stop/lock,
 shut the box down when asked, tell how to wake it, and say what Home
 Assistant sends on the box's audio output.
+It also listens to how loud the pads Home Assistant names are, through
+mic.py: loudness only, never the audio.
 
 Standard library only. The broker is reached through the mosquitto_pub and
 mosquitto_sub binaries that Batocera ships; their options (host, port,
@@ -114,6 +116,22 @@ POWEROFF = ["shutdown", "-P", "-h", "now"]  # what EmulationStation runs then
 NETWORK_EVERY = 30 * 60  # seconds between reports of how to wake the box
 NETWORK_RETRY = 30      # seconds before looking again for a default route
 MAC = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+# The pads' microphones: one mic.py per pad that listens, the overlay's
+# triangle when one is too loud.
+MIC = Path(__file__).with_name("mic.py")
+OVERLAY = Path(__file__).with_name("overlay.py")
+HIDRAW = Path("/sys/class/hidraw")
+PROC = Path("/proc")
+# Where hid_playstation has it, the pads' driver ignores the microphone's
+# reports: the proof that turning a microphone on feeds no phantom input.
+MUTE_PARAM = Path("/sys/module/hid_playstation/parameters/ignore_mic_mute_button")
+MIC_RELEASES = frozenset()  # kernel releases whose driver carries the patch: none yet
+DUALSENSE = "0005:0000054C:00000CE6"  # HID_ID of a DualSense on Bluetooth, measured on joker
+MIC_SCAN = 5            # seconds between looks at the pads while some are named
+PADS_EVERY = 60         # the same while none is: the pads and their batteries
+MIC_RETRY = 30          # seconds before a reader that ended by itself is started again
+READER_GRACE = 2        # seconds a reader gets to turn its microphone off and leave
+WINDOW_MAX = 60         # the most seconds of levels a yell is told by
 
 log = logging.getLogger("ha-batocera")
 
@@ -926,11 +944,99 @@ def descendants(pid):
     return found
 
 
+# --- the pads' microphones ---------------------------------------------------
+
+
+class Pad(NamedTuple):
+    """A DualSense the kernel shows."""
+    node: str           # /dev/hidraw2
+    name: str           # the kernel's HID_NAME
+    battery: "int | None"  # percent
+
+
+def pads(hidraw=HIDRAW):
+    """The DualSense pads on Bluetooth the kernel shows, by id: their
+    Bluetooth address, lower case."""
+    found = {}
+    for entry in hidraw.glob("hidraw*"):
+        device = entry / "device"
+        uevent = read_conf(device / "uevent")
+        pad = uevent.get("HID_UNIQ", "").lower()
+        if uevent.get("HID_ID") != DUALSENSE or not MAC.fullmatch(pad):
+            continue
+        battery = None
+        for capacity in device.glob("power_supply/*/capacity"):
+            try:
+                battery = int(capacity.read_text())
+            except (OSError, ValueError):
+                pass
+        found[pad] = Pad(f"/dev/{entry.name}", uevent.get("HID_NAME", ""), battery)
+    return found
+
+
+def hidraw_holders(proc=PROC):
+    """hidraw node -> the pids that hold it open, in one pass over every
+    process's descriptors."""
+    holders = {}
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fds = list((entry / "fd").iterdir())
+        except OSError:  # gone, or not ours to see
+            continue
+        for fd in fds:
+            try:
+                node = os.readlink(fd)
+            except OSError:
+                continue
+            if node.startswith("/dev/hidraw"):
+                holders.setdefault(node, set()).add(int(entry.name))
+    return holders
+
+
+def mic_driver(param=MUTE_PARAM, release=None):
+    """"ok" when the pads' driver is known to ignore the microphone's
+    reports: it has the parameter of that patch, or the kernel is a release
+    that carries it; else "stock". Never a probe: under the stock driver the
+    reports themselves are taken for input."""
+    if param.exists() or (release or os.uname().release) in MIC_RELEASES:
+        return "ok"
+    return "stock"
+
+
+def bounded(value, low, high, kinds=(int, float)):
+    """Whether value is a number of those kinds from low to high; a
+    boolean is none."""
+    return isinstance(value, kinds) and not isinstance(value, bool) and low <= value <= high
+
+
+def mic_config(payload):
+    """What Home Assistant says on <base>/mic, checked: pads (ids),
+    threshold (dBFS), window (seconds of levels) and need (how many of them
+    over the threshold make a yell). None when it says off ("" or "(null)",
+    mosquitto_sub's empty payload) and, with a warning, when it is not that."""
+    if payload in ("", "(null)"):
+        return None
+    try:
+        config = json.loads(payload)
+    except ValueError:
+        config = None
+    if (isinstance(config, dict) and isinstance(config.get("pads"), list)
+            and all(isinstance(pad, str) and MAC.fullmatch(pad) for pad in config["pads"])
+            and bounded(config.get("threshold"), -100, 0)
+            and bounded(config.get("window"), 1, WINDOW_MAX, int)
+            and bounded(config.get("need"), 1, config["window"], int)):
+        return config
+    log.warning("mic: not a configuration: %.80r", payload)
+    return None
+
+
 class Daemon:
     def __init__(self, base, env, run=subprocess.run, now=time.time, es=None,
                  settings=es_settings, hotkeys=HOTKEYS, screen_every=SCREEN_EVERY,
                  es_alive=es_alive, shutdown_flag=SHUTDOWN_FLAG, wake_on_lan=False,
-                 rom_root=ROMS):
+                 rom_root=ROMS, hidraw=HIDRAW, mute_param=MUTE_PARAM, proc=PROC):
         self.base = base
         self.env = env
         self.run = run
@@ -943,6 +1049,9 @@ class Daemon:
         self.shutdown_flag = shutdown_flag
         self.wake_on_lan = wake_on_lan  # turn Wake-on-LAN on: wake_on_lan=on
         self.rom_root = rom_root  # where each system's ROM folder is
+        self.hidraw = hidraw  # where the kernel shows the pads
+        self.mute_param = mute_param  # the driver's switch for the mute button
+        self.proc = proc      # where the processes holding a pad open are found
         self.shutting_down = None  # the shutdown in progress: {rid, until}
         self.network_sent = None  # the network report on the broker
         self.wol_tried = False  # Wake-on-LAN armed once per run, if it was off
@@ -967,6 +1076,15 @@ class Daemon:
         self.logos_sent = {}  # system name -> hash of its logo on the broker
         self.launching = None   # the launch in progress: {rid, rom, until}
         self.public_web = None  # what public_web_access says on the broker
+        self.mic = None       # what Home Assistant says on <base>/mic (mic_config); None: off
+        self.readers = {}     # pad id -> (its mic.py, its stderr file)
+        self.windows = {}     # pad id -> the levels kept for a yell
+        self.muted = {}       # pad id -> whether its reader's last line said muted
+        self.failed = {}      # pad id -> when its reader ended by itself
+        self.opus = None      # whether mic.py decodes on this box, once asked
+        self.mute_was = None  # the mute button's parameter before the first reader
+        self.driver_warned = False  # a refusal of the driver is in the log
+        self.mic_sent = None  # the mic_state payload on the broker
 
     # --- timers -----------------------------------------------------------
 
@@ -1166,6 +1284,175 @@ class Daemon:
         ended = exit_text(rc, errors)
         if rc:
             log.warning("say: ffmpeg: %s", ended)
+
+    # --- the pads' microphones ----------------------------------------------
+
+    def mic_set(self, payload):
+        """What Home Assistant says on <base>/mic: which pads listen, and
+        how (mic_config). Another one empties the windows; the pads are
+        looked at at once."""
+        config = mic_config(payload)
+        if config != self.mic:
+            self.windows.clear()
+        self.mic = config
+        self.mic_scan()
+
+    def mic_scan(self):
+        """Match the readers to the pads: one per pad Home Assistant names
+        that is connected, while the driver is proven to ignore the
+        microphone's reports and no other process reads the pad. mic_state
+        says how each pad connected or named is, when that changed. Again
+        every MIC_SCAN s while pads are named (an emulator opens a pad late),
+        else every PADS_EVERY s, for the pads and their batteries."""
+        named = set(self.mic["pads"]) if self.mic else set()
+        self.at("mic", MIC_SCAN if named else PADS_EVERY, self.mic_scan)
+        if self.opus is None:
+            self.opus = self.opus_works()
+        driver = mic_driver(self.mute_param)
+        if driver == "ok":
+            self.driver_warned = False
+        elif named and not self.driver_warned:
+            log.warning("mic: no %s: the pads' driver may take their microphone for input, "
+                        "none listens", self.mute_param)
+            self.driver_warned = True
+        found = pads(self.hidraw)
+        holders = hidraw_holders(self.proc) if driver == "ok" and named & found.keys() else {}
+        report = []
+        for pad in sorted(named | found.keys()):
+            there, reader = found.get(pad), self.readers.get(pad)
+            failed_at = self.failed.get(pad)
+            if there is None:
+                state = "absent"
+                self.failed.pop(pad, None)  # the pad going away was it
+            elif pad not in named or driver != "ok":
+                state = "off"
+            elif holders.get(there.node, set()) - {reader[0].pid if reader else None}:
+                state = "busy"
+            elif not self.opus or (failed_at is not None and self.now() - failed_at < MIC_RETRY):
+                state = "failed"
+            elif reader and self.muted.get(pad):
+                state = "muted"
+            else:
+                state = "listening"
+            if reader and state not in ("listening", "muted"):
+                self.end_reader(pad, state)
+            elif not reader and state == "listening":
+                self.start_reader(pad, there.node)
+            report.append({"id": pad, "name": there.name if there else "",
+                           "battery": there.battery if there else None, "state": state})
+        if not self.readers:
+            self.restore_mute_button()
+        self.publish_mic_state({"driver": driver, "opus": self.opus, "pads": report})
+
+    def opus_works(self):
+        """Whether mic.py decodes on this box: libopus loads (--check)."""
+        try:
+            out = self.run([sys.executable, str(MIC), "--check"],
+                           capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as err:
+            log.warning("mic.py --check: %s", err)
+            return False
+        if out.returncode:
+            log.warning("mic.py --check: rc %d %s", out.returncode,
+                        (out.stderr or b"").decode(errors="replace").strip())
+        return out.returncode == 0
+
+    def publish_mic_state(self, state):
+        """mic_state, retained, when it is not what the broker has."""
+        text = json.dumps(state)
+        if text != self.mic_sent:
+            self.pub("mic_state", text)
+            self.mic_sent = text
+
+    def ignore_mute_button(self):
+        """Where the driver has the parameter: its value kept and Y written,
+        so the mute button does nothing while a microphone listens."""
+        if self.mute_was is not None or not self.mute_param.exists():
+            return
+        try:
+            self.mute_was = self.mute_param.read_text()
+            self.mute_param.write_text("Y")
+        except OSError as err:
+            log.warning("%s: %s", self.mute_param, err)
+
+    def restore_mute_button(self):
+        """The parameter's value from before the first reader, put back."""
+        if self.mute_was is None:
+            return
+        try:
+            self.mute_param.write_text(self.mute_was)
+        except OSError as err:
+            log.warning("%s: %s", self.mute_param, err)
+        self.mute_was = None
+
+    def start_reader(self, pad, node):
+        """A reader for a pad, and a thread for its lines (read_mic). The
+        mute button is set to do nothing first."""
+        self.ignore_mute_button()
+        reader, errors = self.spawn_reader(node)
+        self.readers[pad] = (reader, errors)
+        self.failed.pop(pad, None)
+        threading.Thread(target=self.guarded, args=(self.read_mic, pad, reader),
+                         daemon=True).start()
+        log.info("reader of %s started on %s", pad, node)
+
+    def spawn_reader(self, node):
+        """mic.py on a pad's node: its lines on a pipe, its stderr in an
+        unnamed file, read once it has ended."""
+        errors = tempfile.TemporaryFile()
+        reader = subprocess.Popen([sys.executable, str(MIC), node], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=errors, env=self.env)
+        return reader, errors
+
+    def read_mic(self, pad, reader):
+        """A thread's work, as read_sub: a reader's lines to the loop, each
+        with the reader it came from, then its goodbye."""
+        with reader.stdout:
+            for line in lines(reader.stdout):
+                self.inbox.put((self.on_mic, (pad, reader, line)))
+        self.inbox.put((self.mic_gone, (pad, reader)))
+
+    def drop_reader(self, pad):
+        """A pad's reader taken out, with what it said: (reader, its stderr file)."""
+        self.windows.pop(pad, None)
+        return self.readers.pop(pad)
+
+    def mic_gone(self, item):
+        """A reader's goodbye, (pad, reader): its stdout has ended. Only the
+        pad's reader now is looked at; one end_reader ended was reaped
+        there. This one ended by itself: reaped and logged, and the pad may
+        not start another for MIC_RETRY s."""
+        pad, reader = item
+        if self.readers.get(pad, (None,))[0] is not reader:
+            return
+        _, errors = self.drop_reader(pad)
+        log.warning("reader of %s ended: %s", pad, exit_text(reader.wait(), errors))
+        self.failed[pad] = self.now()
+        self.mic_scan()
+
+    def end_reader(self, pad, why):
+        """End a pad's reader, which turns the microphone off on its way
+        out: SIGTERM, READER_GRACE s, then SIGKILL."""
+        reader, errors = self.drop_reader(pad)
+        reader.terminate()
+        try:
+            rc = reader.wait(timeout=READER_GRACE)
+        except subprocess.TimeoutExpired:
+            reader.kill()
+            rc = reader.wait()
+        log.info("reader of %s ended (%s): %s", pad, why, exit_text(rc, errors))
+
+    def mic_end(self):
+        """The daemon leaving: every reader ended, the mute button's
+        parameter put back, and mic_state said once more, every pad off."""
+        for pad in list(self.readers):
+            self.end_reader(pad, "leaving")
+        self.restore_mute_button()
+        if self.mic_sent is not None:
+            state = json.loads(self.mic_sent)
+            for pad in state["pads"]:
+                pad["state"] = "off"
+            self.publish_mic_state(state)
 
     # --- requests -----------------------------------------------------------
 
@@ -1573,6 +1860,8 @@ class Daemon:
         }
         log.info("playing %s (%s)", name, system)
         self.publish_game()
+        if self.readers:  # an emulator may open a pad now: look at once
+            self.mic_scan()
         self.at("pausable", PAUSABLE_AFTER, self.check_pausable)
         if self.locked or self.shutting_down:
             # The hook cannot refuse a launch: its exit code is ignored.
@@ -1677,6 +1966,8 @@ class Daemon:
             self.watch(payload)
         elif leaf == "say":
             self.say(payload)
+        elif leaf == "mic":
+            self.mic_set(payload)
         elif leaf == "catalog/index":
             if self.index_sent is None and payload:  # left by an earlier run
                 try:
@@ -1747,7 +2038,8 @@ class Daemon:
              "--will-qos", "1", "--will-retain",
              "-t", f"{self.base}/cmd", "-t", f"{self.base}/lock", "-t", avail,
              "-t", f"{self.base}/req", "-t", f"{self.base}/watch",
-             "-t", f"{self.base}/say", "-t", f"{self.base}/catalog/index"],
+             "-t", f"{self.base}/say", "-t", f"{self.base}/mic",
+             "-t", f"{self.base}/catalog/index"],
             stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, env=self.env)
 
     def boot(self):
@@ -1758,6 +2050,7 @@ class Daemon:
         self.publish_all()
         self.at("catalog", INDEX_WAIT, self.scheduled_catalog)
         self.at("network", 0, self.check_network)
+        self.at("mic", 0, self.mic_scan)
         if self.screen_every > 0:
             self.at("screen", 0, self.screen)
 
@@ -1795,6 +2088,7 @@ class Daemon:
                 self.run_timers()
                 self.tick()
         finally:
+            self.mic_end()
             self.stopping = True
             if sub:
                 sub.terminate()
