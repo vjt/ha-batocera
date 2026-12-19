@@ -268,6 +268,33 @@ async def test_a_picked_pad_the_box_no_longer_lists_is_still_offered(hass, mqtt_
     ]
 
 
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_what_the_box_says_of_its_pads_is_checked(hass, mqtt_mock, setup):
+    def pad(pad_id=GREY, name=NAME, battery=95, state="off"):
+        return {"id": pad_id, "name": name, "battery": battery, "state": state}
+
+    async def report(*pads, driver="ok"):
+        fire(hass, "mic_state", json.dumps({"driver": driver, "opus": True, "pads": list(pads)}))
+        await hass.async_block_till_done()
+
+    await report(
+        pad(), pad("not a pad"), pad(OTHER, name="x" * 65), pad("aa:bb:cc:dd:ee:ff", state="loud")
+    )
+    result = await hass.config_entries.options.async_init(setup.entry_id)
+    assert pad_field(result) == [{"value": GREY, "label": f"{NAME} ({GREY})"}]
+
+    await pick(hass, setup, GREY)
+    for battery in (101, -1, True):
+        await report(pad(battery=battery))
+        assert hass.states.get(SWITCH).attributes["pads"] == [pad(battery=None)]
+
+    await report(pad(), driver="patched")
+    assert hass.states.get(SWITCH).attributes["driver"] is None
+    with pytest.raises(ServiceValidationError) as error:
+        await call(hass, "switch", "turn_on", SWITCH)
+    assert error.value.translation_key == "mic_no_daemon"
+
+
 async def test_without_pads_the_options_have_no_such_field(hass, mqtt_mock, setup):
     result = await hass.config_entries.options.async_init(setup.entry_id)
     assert "mic_pads" not in [str(key) for key in result["data_schema"].schema]
