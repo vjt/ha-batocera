@@ -1138,6 +1138,24 @@ class YellTest(MicCase):
             self.hear(-15, times=8)
         self.assertEqual(len(self.yells()), 1)
 
+    def test_the_windows_restart_empty_after_a_sentence(self):
+        self.hear(-15, times=7)
+        player = mock.Mock()
+        player.poll.return_value = None
+        self.d.saying = (player, io.BytesIO())
+        self.hear(-15)                             # the box's own voice, heard by the pad
+        player.poll.return_value = 0
+        self.d.tick()
+        self.hear(-15)
+        self.assertEqual(self.yells(), [])
+
+    def test_the_windows_restart_empty_after_a_yell(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+        self.clock.t += hb.MIC_DEAF                # deaf, and no line came meanwhile
+        self.hear(-15)
+        self.assertEqual(len(self.yells()), 1)
+
     def test_every_pad_has_its_window_and_a_yell_empties_all(self):
         self.pad(3, OTHER)
         with self.assertLogs(hb.log, "INFO"):
