@@ -252,6 +252,15 @@ class InstallTest(unittest.TestCase):
         self.assertLess(max(at["mic.py"], at["overlay.py"]), at["ha_batocera.py"])
 
 
+class StartTimeTest(TempDirTest):
+    def test_a_command_name_of_any_bytes(self):
+        (self.tmp / "77").mkdir()  # a process named "a) b" and two bytes that are not UTF-8
+        (self.tmp / "77" / "stat").write_bytes(
+            b"77 (a) b\xff\xfe) S 1 77 77 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 12345 1000 50\n")
+        self.assertEqual(hb.starttime(77, self.tmp), "12345")
+        self.assertIsNone(hb.starttime(78, self.tmp))  # gone
+
+
 class GameIdTest(unittest.TestCase):
     def test_md5_of_the_path(self):
         # The same id names the game in the catalog and while it runs.

@@ -875,16 +875,18 @@ class EsApi:
             raise EsError(f"/quit: HTTP {status}")
 
 
-def starttime(pid):
+def starttime(pid, proc=PROC):
     """Kernel start time of a process, or None if it is gone.
 
     Comparing it guards against the pid being reused by another process.
+    Read as bytes: the command name before it is the process's to choose,
+    any bytes, ")" included; the fields start after the last ")".
     """
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
+        stat = (proc / str(pid) / "stat").read_bytes()
     except OSError:
         return None
-    return stat.rsplit(")", 1)[1].split()[19]  # field 22
+    return stat.rsplit(b")", 1)[1].split()[19].decode()  # field 22
 
 
 def started_at(pid):
