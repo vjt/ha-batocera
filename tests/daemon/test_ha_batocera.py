@@ -3004,12 +3004,21 @@ class DaemonTest(TempDirTest):
         self.assertEqual(sum(t.endswith("/last_session") for t, _ in self.run.published()), 1)
 
     def fake_launcher(self, *args):
-        """A process with emulatorlauncher's command line, as Batocera runs it."""
+        """A process with emulatorlauncher's command line, as Batocera runs
+        it. Popen returns once the exec has closed the child's close-on-exec
+        descriptors, before the kernel has set the new program's command
+        line, which reads empty meanwhile: it is waited for."""
         script = self.tmp / "emulatorlauncher"
         script.write_text("import time\ntime.sleep(60)\n")
         launcher = subprocess.Popen([sys.executable, str(script), *args])
         self.addCleanup(launcher.wait)
         self.addCleanup(launcher.kill)
+        cmdline = Path(f"/proc/{launcher.pid}/cmdline")
+        deadline = time.monotonic() + 10
+        while str(script).encode() not in cmdline.read_bytes().split(b"\0"):
+            if time.monotonic() > deadline:
+                self.fail(f"no command line for the fake launcher: {cmdline.read_bytes()!r}")
+            time.sleep(0.01)
         return launcher
 
     def test_adopts_a_game_already_running(self):
