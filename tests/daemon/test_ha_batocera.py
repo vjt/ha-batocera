@@ -692,7 +692,7 @@ class MicCase(TempDirTest):
         self.hidraw, self.dev, self.proc = self.tmp / "hidraw", self.tmp / "dev", self.tmp / "proc"
         for tree in (self.hidraw, self.dev, self.proc):
             tree.mkdir()
-        self.param = self.tmp / "param"
+        self.param, self.kept = self.tmp / "param", self.tmp / "mute"
         self.param.write_text("N\n")
         self.run = Recorder()
         self.clock = Clock()
@@ -702,7 +702,7 @@ class MicCase(TempDirTest):
 
     def daemon(self):
         return hb.Daemon("batocera/test", {}, run=self.run, now=self.clock, hidraw=self.hidraw,
-                         mute_param=self.param, proc=self.proc, dev=self.dev)
+                         mute_param=self.param, mute_kept=self.kept, proc=self.proc, dev=self.dev)
 
     def node(self, n):
         return str(self.dev / f"hidraw{n}")
@@ -822,6 +822,7 @@ class MicTest(MicCase):
         self.assertEqual(self.readers.nodes, [self.node(2)])
         self.assertEqual(self.state_of(), "listening")
         self.assertEqual(self.param.read_text(), "Y")  # the mute button does nothing
+        self.assertEqual(self.kept.read_text(), "N\n")  # what it was, beyond this daemon's life
         self.assertEqual(self.d.timers["mic"][0], self.clock.t + hb.MIC_SCAN)
         with self.assertNoLogs(hb.log):
             self.mic()
@@ -835,6 +836,16 @@ class MicTest(MicCase):
         reader.terminate.assert_called_once()
         self.assertEqual(self.state_of(), "off")
         self.assertEqual(self.param.read_text(), "N\n")
+        self.assertFalse(self.kept.exists())
+
+    def test_a_crash_leaves_the_button_s_value_to_the_next_daemon(self):
+        self.listen()
+        # Killed or crashed: no mic_end, the parameter stays Y. The next one
+        # puts back what was there before, not the Y it finds.
+        with mock.patch.object(hb, "running_launcher", return_value=None):
+            self.daemon().boot()
+        self.assertEqual(self.param.read_text(), "N\n")
+        self.assertFalse(self.kept.exists())
 
     def test_a_reader_that_does_not_end_is_killed(self):
         reader = self.listen()
@@ -1005,6 +1016,7 @@ class MicTest(MicCase):
         self.assertEqual(logs.output, [f"INFO:ha-batocera:reader of {GREY} ended (leaving): rc 0"])
         reader.terminate.assert_called_once()
         self.assertEqual(self.param.read_text(), "N\n")
+        self.assertFalse(self.kept.exists())
         self.assertEqual(self.state_of(), "off")
 
 
@@ -1486,16 +1498,19 @@ class EsApiTest(unittest.TestCase):
             self.es.running()
 
 
-class CatalogDaemonTest(unittest.TestCase):
+class CatalogDaemonTest(TempDirTest):
     def setUp(self):
+        super().setUp()
         self.fake = FakeEs()
         self.addCleanup(self.fake.close)
         self.fake.games = json.loads(json.dumps(SYNTHETIC["games"]))
         self.run = Recorder()
         self.clock = Clock()
         self.settings = {}
+        # boot() looks for a mute button value a crash left: never the box's own.
         self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
-                           es=hb.EsApi(self.fake.url), settings=lambda: self.settings)
+                           es=hb.EsApi(self.fake.url), settings=lambda: self.settings,
+                           mute_kept=self.tmp / "mute")
 
     def published(self):
         out = [(t, p) for t, p in self.run.published() if not t.endswith("/public_web_access")]
@@ -2692,7 +2707,8 @@ class ServeTest(TempDirTest):
         self.run = FfmpegRecorder()
         self.clock = Clock()
         self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
-                           es=hb.EsApi(self.fake.url), settings=dict, screen_every=0)
+                           es=hb.EsApi(self.fake.url), settings=dict, screen_every=0,
+                           mute_kept=self.tmp / "mute")
         with self.assertLogs(hb.log, "INFO"):
             self.d.refresh_catalog()
         self.subs = []

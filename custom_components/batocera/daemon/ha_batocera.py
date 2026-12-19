@@ -128,6 +128,9 @@ PROC = Path("/proc")
 # Where hid_playstation has it, the pads' driver ignores the microphone's
 # reports: the proof that turning a microphone on feeds no phantom input.
 MUTE_PARAM = Path("/sys/module/hid_playstation/parameters/ignore_mic_mute_button")
+# Its value from before the first reader, while one runs. A file beside the
+# FIFO, not memory: after a crash the next start puts it back.
+MUTE_KEPT = FIFO.with_name("ha-batocera.mute")
 MIC_RELEASES = frozenset()  # kernel releases whose driver carries the patch: none yet
 DUALSENSE = "0005:0000054C:00000CE6"  # HID_ID of a DualSense on Bluetooth, measured on joker
 MIC_SCAN = 5            # seconds between looks at the pads while some are named
@@ -1039,7 +1042,8 @@ class Daemon:
     def __init__(self, base, env, run=subprocess.run, now=time.time, es=None,
                  settings=es_settings, hotkeys=HOTKEYS, screen_every=SCREEN_EVERY,
                  es_alive=es_alive, shutdown_flag=SHUTDOWN_FLAG, wake_on_lan=False,
-                 rom_root=ROMS, hidraw=HIDRAW, mute_param=MUTE_PARAM, proc=PROC, dev=DEV):
+                 rom_root=ROMS, hidraw=HIDRAW, mute_param=MUTE_PARAM, mute_kept=MUTE_KEPT,
+                 proc=PROC, dev=DEV):
         self.base = base
         self.env = env
         self.run = run
@@ -1054,6 +1058,7 @@ class Daemon:
         self.rom_root = rom_root  # where each system's ROM folder is
         self.hidraw = hidraw  # where the kernel shows the pads
         self.mute_param = mute_param  # the driver's switch for the mute button
+        self.mute_kept = mute_kept  # its value before the first reader, while one runs
         self.proc = proc      # where the processes holding a pad open are found
         self.dev = dev        # where the pads' nodes are
         self.shutting_down = None  # the shutdown in progress: {rid, until}
@@ -1086,7 +1091,6 @@ class Daemon:
         self.muted = {}       # pad id -> whether its reader's last line said muted
         self.failed = {}      # pad id -> when its reader ended by itself
         self.opus = None      # whether mic.py decodes on this box, once asked
-        self.mute_was = None  # the mute button's parameter before the first reader
         self.driver_warned = False  # a refusal of the driver is in the log
         self.mic_sent = None  # the mic_state payload on the broker
 
@@ -1370,25 +1374,28 @@ class Daemon:
             self.mic_sent = text
 
     def ignore_mute_button(self):
-        """Where the driver has the parameter: its value kept and Y written,
-        so the mute button does nothing while a microphone listens."""
-        if self.mute_was is not None or not self.mute_param.exists():
+        """Where the driver has the parameter: its value kept in mute_kept,
+        then Y written, so the mute button does nothing while a microphone
+        listens. Nothing is written unless the value is kept."""
+        if self.mute_kept.exists() or not self.mute_param.exists():
             return
         try:
-            self.mute_was = self.mute_param.read_text()
+            self.mute_kept.write_text(self.mute_param.read_text())
             self.mute_param.write_text("Y")
         except OSError as err:
-            log.warning("%s: %s", self.mute_param, err)
+            log.warning("mute button: %s", err)
 
     def restore_mute_button(self):
-        """The parameter's value from before the first reader, put back."""
-        if self.mute_was is None:
+        """The parameter's value from before the first reader, put back
+        from mute_kept, which then goes: after the last reader, and at the
+        start, for what a crash left."""
+        if not self.mute_kept.exists():
             return
         try:
-            self.mute_param.write_text(self.mute_was)
+            self.mute_param.write_text(self.mute_kept.read_text())
         except OSError as err:
-            log.warning("%s: %s", self.mute_param, err)
-        self.mute_was = None
+            log.warning("mute button: %s", err)
+        self.mute_kept.unlink(missing_ok=True)
 
     def start_reader(self, pad, node):
         """A reader for a pad, and a thread for its lines (read_mic). The
@@ -2073,7 +2080,8 @@ class Daemon:
         """What serve() does first. The catalog waits a moment: mosquitto_sub
         hands back the index an earlier run left, and with it what is on the
         broker, so the first read leaves nothing behind (see on_mqtt)."""
-        self.adopt()  # first: never say "idle" over a running game
+        self.restore_mute_button()  # what a crash may have left
+        self.adopt()  # before any publish: never say "idle" over a running game
         self.publish_all()
         self.at("catalog", INDEX_WAIT, self.scheduled_catalog)
         self.at("network", 0, self.check_network)
