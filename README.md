@@ -355,6 +355,12 @@ restrict it. The installer points out the same, and `es_web_notifier`
   game still running past its block is stopped and the break counts from
   then. Of the games that ended meanwhile only the last is known: the box
   keeps one `last_session`.
+- **A daemon killed outright** (SIGKILL, power loss) leaves
+  `ignore_mic_mute_button` set to `Y` until the daemon is started again,
+  which puts the old value back; the box's reboot does too.
+- **Microphones.** Only the DualSense (054c:0ce6) on Bluetooth is known to
+  work, and only under a `hid_playstation` that ignores the microphone's
+  reports.
 - **Pause has no feedback.** The pause hotkey toggles and nothing reports
   back: pausing from the pad leaves `paused` wrong until the game ends. Play
   time keeps counting while paused.

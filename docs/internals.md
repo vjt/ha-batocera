@@ -14,10 +14,10 @@ flowchart LR
     daemon -->|"games, launch on 127.0.0.1:1234"| es[EmulationStation]
     daemon -->|"stop"| swiss[batocera-es-swissknife]
   end
-  daemon -->|"state, screen, catalog/*, resp/*"| broker[MQTT broker]
-  broker -->|"cmd, lock, req, watch, say"| daemon
+  daemon -->|"state, screen, catalog/*, resp/*, mic_state, yell"| broker[MQTT broker]
+  broker -->|"cmd, lock, req, watch, say, mic"| daemon
   broker -->|"what the box publishes"| ha["Home Assistant: media player, page, limits"]
-  ha -->|"cmd, lock, req, watch, say"| broker
+  ha -->|"cmd, lock, req, watch, say, mic"| broker
 ```
 
 - Batocera runs every executable in `/userdata/system/scripts/` when a game
@@ -72,6 +72,53 @@ flowchart LR
   `-f pulse`: that output quits before the server has played the end);
   a new sentence ends the one still playing. Home Assistant drops what an
   engine takes more than 30 seconds to make.
+- The pads' microphones listen when Home Assistant names the pads on `mic`
+  (a DualSense, 054c:0ce6, on Bluetooth; no other pad is known to work).
+  The daemon starts one `mic.py` per named pad that is connected, on the
+  pad's hidraw node, and looks again every 5 seconds while pads are named
+  (60 seconds, for the pads and their batteries, while none is). The reader
+  turns the pad's microphone on, decodes its audio with `libopus` and prints
+  one line a second: RMS and peak in dBFS, the audio reports decoded and
+  missed, and whether the pad's mute button is on. No audio leaves the
+  reader process: the daemon, the logs and the broker only ever see those
+  numbers. The reader turns the microphone off when it ends, on SIGTERM, on
+  a closed pipe or on an error. When it was killed or died before it could,
+  the daemon sends the off report itself (to the pad's own node only), as a
+  pad left streaming would fill a process that holds its node with audio it
+  takes for input. A reader that ends by itself is not started again for 30
+  seconds (`failed`).
+- The daemon turns a microphone on only when the pads' driver is proven to
+  ignore its reports, else they are taken for input. The proof is the
+  `ignore_mic_mute_button` parameter of `hid_playstation`
+  (`/sys/module/hid_playstation/parameters/`), or a kernel release known to
+  carry the patch (none yet): `driver` in `mic_state` is `ok` or `stock`.
+  There is no probe, as a probe is a microphone turned on under a driver
+  that may not ignore it. While a reader runs the daemon sets the parameter
+  to `Y`, so the mute button does nothing, and puts the old value back after
+  the last one. It keeps that value in `/var/run/ha-batocera.mute`, beside
+  the FIFO, and puts it back at its start: a crash does not leave the mute
+  button dead. After a SIGKILL the parameter stays `Y` until the daemon is
+  started again, which restores it before anything else; the reader, whose
+  pipe is closed, turns its microphone off at its next line.
+- A pad is read only when no other process holds its hidraw node: the
+  daemon looks at every process's descriptors on each look and, while one
+  holds the node (an emulator, another reader of the box), the pad is `busy`
+  and has no reader. The pad is read again when the holder lets go.
+- Yells are told by a window: Home Assistant sends, with the pads, a
+  `threshold` (dBFS), a `window` (seconds, at most 60) and `need`. A pad's
+  window is its last `window` readings of one second; when `need` of them
+  are above the threshold it is a yell. The daemon then publishes `yell`
+  (not retained), draws the warning triangle for 6 seconds, empties every
+  window and hears nothing for 30 seconds. Nothing is heard either while a
+  sentence plays on `say`, so the box does not answer its own voice. A new
+  `mic` empties the windows.
+- The triangle is drawn by `overlay.py`, started at the first yell and
+  ended when its time is over (the next yell starts it again): a client of the Wayland compositor over its socket
+  (standard library only, no `libwayland`), a `wlr-layer-shell` surface on
+  the overlay layer, so over fullscreen games, with an empty input region:
+  it takes no key, pad or pointer event. The daemon tells it `warn <seconds>`
+  on its standard input, which never blocks it; a compositor that does not
+  answer ends the overlay with a line in the log, and no more.
 - A launch quits the running game first, then asks EmulationStation to launch
   the new one, as if it were picked in its menus: the hook, the lock and the
   limits see an ordinary launch.
@@ -124,6 +171,9 @@ Files on the box:
 | `/userdata/system/ha-batocera/ha-batocera.conf` | `device=` and, optionally, `topic_prefix=` (default `batocera`), `screen_every=` and `wake_on_lan=` (`on` or `off`, default `off`) |
 | `/userdata/system/ha-batocera/mosquitto_pub`, `mosquitto_sub` | broker options, one per line: `-h mqtt.example.lan`, `-p 1883`, `-u user`, `-P password`; TLS options such as `--cafile` work too |
 | `/userdata/system/logs/ha-batocera.log` | the daemon's log |
+| `/userdata/system/logs/ha-batocera-mic.log` | a line a second per listening pad: `<pad> <rms> <peak> <frames> <lost>` (dBFS), to set the threshold by; two files of 5 MB at most (`.1` the older) |
+| `/userdata/system/ha-batocera/mic.py`, `overlay.py` | the pads' microphone reader and the warning triangle, started by the daemon |
+| `/var/run/ha-batocera.mute` | while a reader runs: the value `ignore_mic_mute_button` had before; gone with the last reader |
 
 After changing any of them: `batocera-services stop ha_batocera; batocera-services start ha_batocera`.
 
@@ -226,9 +276,19 @@ All under `batocera/<device>/` (the prefix is set by `topic_prefix` and
 | `watch` | no | Home Assistant | `live`: someone watches, send live frames for 60 seconds; `off`: nobody does |
 | `say` | no | Home Assistant | JSON `{"audio": "<base64 of an MP3>"}`, at most 512 KB of audio: played once on the box's audio output |
 | `resp/<id>` | no | box | JSON: the answer to request `<id>` |
+| `mic` | yes | Home Assistant | empty: off; else JSON `{"pads": ["0c:27:56:26:bd:cb"], "threshold": -25, "need": 8, "window": 12}`: the pads' Bluetooth addresses (lower case), the level in dBFS (-100 to 0), seconds of the window (1 to 60) and how many of them above the level make a yell (1 to `window`); anything else is dropped with a warning and counts as off |
+| `mic_state` | yes | box | JSON: `driver` (`ok` / `stock`), `opus` (whether `libopus` loads), `pads`: a list of `id`, `name`, `battery` (percent, or `null`), `state` |
+| `yell` | no | box | JSON: `at` (ISO 8601 UTC), `pad`, `levels` (the window's readings in dBFS, `null` for silence), `threshold` |
 
 An empty retained message clears the topic. When a game ends, `last_session`
 is published before `state` turns `idle`.
+
+The `state` of a pad in `mic_state`: `listening` (its reader runs), `muted`
+(its reader runs, the pad's mute button is on), `off`
+(connected, not named, or the driver is `stock`), `absent` (named or read, not
+connected), `busy` (another process holds its node), `failed` (its reader
+ended by itself less than 30 seconds ago, or `libopus` does not load). It is
+published when it changes; when the daemon leaves, every pad is `off`.
 
 `network` is the interface of the IPv4 default route, from `ip -j`, and
 its Wake-on-LAN setting, from `ethtool`, checked when the daemon starts
@@ -245,9 +305,10 @@ magic packet; a field it cannot tell is empty. Home Assistant shows them as
 the diagnostic Wake-on-LAN binary sensor.
 
 If your broker uses ACLs, the box needs to publish to `batocera/<device>/#`
-and to subscribe to its `cmd`, `lock`, `req`, `watch`, `say`, `availability`
-and `catalog/index` topics; Home Assistant needs to read `batocera/<device>/#`
-and to publish `cmd`, `lock`, `req`, `watch` and `say`.
+and to subscribe to its `cmd`, `lock`, `req`, `watch`, `say`, `mic`,
+`availability` and `catalog/index` topics; Home Assistant needs to read
+`batocera/<device>/#` and to publish `cmd`, `lock`, `req`, `watch`, `say` and
+`mic`.
 
 ### The catalog
 
