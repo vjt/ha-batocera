@@ -95,7 +95,9 @@ flowchart LR
   (`/sys/module/hid_playstation/parameters/`), or a kernel release known to
   carry the patch (none yet): `driver` in `mic_state` is `ok` or `stock`.
   There is no probe, as a probe is a microphone turned on under a driver
-  that may not ignore it. While a reader runs the daemon sets the parameter
+  that may not ignore it. `mic.py` asks for the same proof itself: without
+  it, it sends nothing and ends with status 1 and one line on stderr, so a
+  hand run on a stock box does no harm. While a reader runs the daemon sets the parameter
   to `Y`, so the mute button does nothing, and puts the old value back after
   the last one. It keeps that value in `/var/run/ha-batocera.mute`, beside
   the FIFO, and puts it back at its start: a crash does not leave the mute

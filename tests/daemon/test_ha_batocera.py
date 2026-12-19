@@ -887,12 +887,9 @@ class MicTest(MicCase):
                 self.assertEqual(hb.hidraw_holders(nodes, self.proc),
                                  {self.node(2): {101, 102}, self.node(3): {102}})
 
-    def test_mic_driver(self):
-        self.assertEqual(hb.mic_driver(self.param), "ok")
-        self.param.unlink()
-        self.assertEqual(hb.mic_driver(self.param), "stock")
-        with mock.patch.object(hb, "MIC_RELEASES", {os.uname().release}):
-            self.assertEqual(hb.mic_driver(self.param), "ok")
+    def test_the_driver_s_proof_is_mic_py_s(self):
+        self.assertEqual(hb.MUTE_PARAM, Path(hb.mic.MUTE_PARAM))
+        self.assertEqual(hb.Daemon("batocera/test", {}).mute_param, hb.MUTE_PARAM)
 
     def test_mic_config(self):
         self.assertEqual(hb.mic_config(MIC), json.loads(MIC))

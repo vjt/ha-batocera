@@ -129,13 +129,12 @@ OVERLAY = Path(__file__).with_name("overlay.py")
 HIDRAW = Path("/sys/class/hidraw")
 DEV = Path("/dev")
 PROC = Path("/proc")
-# Where hid_playstation has it, the pads' driver ignores the microphone's
-# reports: the proof that turning a microphone on feeds no phantom input.
-MUTE_PARAM = Path("/sys/module/hid_playstation/parameters/ignore_mic_mute_button")
+# The driver's parameter that proves it ignores the microphone's reports
+# (mic.driver), and switches the mute button off.
+MUTE_PARAM = Path(mic.MUTE_PARAM)
 # Its value from before the first reader, while one runs. A file beside the
 # FIFO, not memory: after a crash the next start puts it back.
 MUTE_KEPT = FIFO.with_name("ha-batocera.mute")
-MIC_RELEASES = frozenset()  # kernel releases whose driver carries the patch: none yet
 DUALSENSE = "0005:0000054C:00000CE6"  # HID_ID of a DualSense on Bluetooth, measured on joker
 MIC_SCAN = 5            # seconds between looks at the pads while some are named
 PADS_EVERY = 60         # the same while none is: the pads and their batteries
@@ -1050,16 +1049,6 @@ def hidraw_holders(nodes, proc=PROC):
     return holders
 
 
-def mic_driver(param=MUTE_PARAM, release=None):
-    """"ok" when the pads' driver is known to ignore the microphone's
-    reports: it has the parameter of that patch, or the kernel is a release
-    that carries it; else "stock". Never a probe: under the stock driver the
-    reports themselves are taken for input."""
-    if param.exists() or (release or os.uname().release) in MIC_RELEASES:
-        return "ok"
-    return "stock"
-
-
 def bounded(value, low, high, kinds=(int, float)):
     """Whether value is a number of those kinds from low to high; a
     boolean is none."""
@@ -1396,7 +1385,7 @@ class Daemon:
         self.at("mic", MIC_SCAN if named else PADS_EVERY, self.mic_scan)
         if self.opus is None:
             self.opus = self.opus_works()
-        driver = mic_driver(self.mute_param)
+        driver = mic.driver(self.mute_param)
         if driver == "ok":
             self.driver_warned = False
         elif named and not self.driver_warned:
@@ -1587,7 +1576,7 @@ class Daemon:
         driver is proven, and only to the pad's own node: a node gone, or
         another device's now, gets nothing."""
         there = pads(self.hidraw, self.dev).get(pad)
-        if mic_driver(self.mute_param) != "ok" or there is None or there.node != node:
+        if mic.driver(self.mute_param) != "ok" or there is None or there.node != node:
             return
         try:
             fd = os.open(node, os.O_WRONLY)

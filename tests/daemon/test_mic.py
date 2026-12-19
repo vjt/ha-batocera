@@ -10,6 +10,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -185,6 +186,50 @@ class OpusTest(unittest.TestCase):
             levels.append(mic.dbfs(math.sqrt(sum(v * v for v in samples) / 480) / 32768))
         for level in levels[4:]:
             self.assertAlmostEqual(level, -9.0, delta=1.5)
+
+
+class DriverTest(unittest.TestCase):
+    def test_driver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            param = Path(tmp) / "ignore_mic_mute_button"
+            self.assertEqual(mic.driver(param), "stock")
+            param.write_text("N\n")
+            self.assertEqual(mic.driver(param), "ok")
+            param.unlink()
+            with mock.patch.object(mic, "RELEASES", {os.uname().release}):
+                self.assertEqual(mic.driver(param), "ok")
+
+
+class MainTest(unittest.TestCase):
+    """mic.py run on a node, its proof of the driver a file of the test's
+    and its decoder a stub: the node is a plain file, read empty at once."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.param, self.node = Path(tmp.name) / "ignore_mic_mute_button", Path(tmp.name) / "hidraw2"
+        self.node.touch()
+
+    def main(self):
+        script = ("import sys, types; sys.path.insert(0, sys.argv[1]); import mic; "
+                  "mic.MUTE_PARAM, mic.RELEASES = sys.argv[2], frozenset(); "
+                  "mic.Decoder = lambda: types.SimpleNamespace(decode=lambda packet: []); "
+                  "sys.exit(mic.main(['mic.py', sys.argv[3]]))")
+        return subprocess.run([sys.executable, "-c", script, str(DAEMON), str(self.param), str(self.node)],
+                              capture_output=True, text=True, timeout=10)
+
+    def test_a_stock_driver_gets_nothing(self):
+        done = self.main()
+        self.assertEqual((done.returncode, done.stderr), (
+            1, f"mic: no {self.param}: the pads' driver may take the microphone's reports for input\n"))
+        self.assertEqual(self.node.read_bytes(), b"")
+
+    def test_a_proven_driver_gets_the_microphone_on(self):
+        self.param.write_text("N\n")
+        done = self.main()
+        self.assertEqual((done.returncode, done.stderr), (1, "mic: the pad is gone\n"))
+        self.assertEqual(self.node.read_bytes(), mic.mic_report(0, 0x03) + b"".join(
+            mic.mic_report(seq, 0x02) for seq in (1, 2, 3)))
 
 
 class CheckTest(unittest.TestCase):

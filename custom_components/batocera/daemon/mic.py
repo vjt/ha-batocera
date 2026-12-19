@@ -5,7 +5,9 @@
                           report 0x31 with libopus and prints, once a second,
                           "<rms dBFS> <peak dBFS> <frames> <lost> <muted>" (muted: 0, 1 or ? when not yet heard).
                           Ends with status 0 on SIGTERM, SIGINT or when stdout is gone, with status 1 and one line
-                          on stderr when the pad is; the microphone is turned off again in every case.
+                          on stderr when the pad is; the microphone is turned off again in every case. Under a
+                          driver not proven to ignore the microphone's reports (driver()) it sends nothing: status
+                          1, one line on stderr.
     mic.py --check        exits 0 when libopus.so.0 loads and makes a decoder, else 1 with the reason on stderr.
 
 Standard library plus ctypes on libopus. Protocol: dualsense-mic's docs/PROTOCOL.md.
@@ -22,9 +24,22 @@ import time
 import zlib
 
 OUT_SEED, IN_SEED = b"\xa2", b"\xa1"
+# Where hid_playstation has it, the pads' driver ignores the microphone's reports: the proof that turning a
+# microphone on feeds no phantom input. Or a kernel release known to carry that patch: none yet.
+MUTE_PARAM = "/sys/module/hid_playstation/parameters/ignore_mic_mute_button"
+RELEASES = frozenset()
 FRAME = 480  # samples of one 10 ms Opus frame at 48 kHz
 LINE_EVERY = 1.0
 ENABLE_EVERY = 2.0  # some pads stop the stream after 7-15 s without a resend
+
+
+def driver(param=MUTE_PARAM, release=None):
+    """"ok" when the pads' driver is known to ignore the microphone's reports: it has the parameter of that patch, or
+    the kernel is a release that carries it; else "stock". Never a probe: under the stock driver the reports
+    themselves are taken for input."""
+    if os.path.exists(param) or (release or os.uname().release) in RELEASES:
+        return "ok"
+    return "stock"
 
 
 def crc(seed, data):
@@ -164,6 +179,9 @@ def main(argv):
         return 0
     if len(argv) != 2:
         print("usage: mic.py /dev/hidrawN | --check", file=sys.stderr)
+        return 1
+    if driver(MUTE_PARAM) != "ok":
+        print(f"mic: no {MUTE_PARAM}: the pads' driver may take the microphone's reports for input", file=sys.stderr)
         return 1
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
