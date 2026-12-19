@@ -262,6 +262,11 @@ class ConfTest(TempDirTest):
     def test_missing_conf(self):
         self.assertEqual(hb.read_conf(self.tmp / "nope"), {})
 
+    def test_conf_that_is_not_utf_8(self):
+        path = self.tmp / "conf"
+        path.write_bytes(b"HID_NAME=Pad \xff\xfe\nHID_UNIQ=x\n")
+        self.assertEqual(hb.read_conf(path), {"HID_NAME": "Pad ��", "HID_UNIQ": "x"})
+
     def test_on_or_off(self):
         self.assertTrue(hb.conf_on({"wake_on_lan": "on"}, "wake_on_lan"))
         self.assertTrue(hb.conf_on({"wake_on_lan": "ON"}, "wake_on_lan"))
@@ -784,6 +789,15 @@ class MicTest(MicCase):
         shutil.rmtree(self.hidraw / "hidraw2" / "device" / "power_supply")
         self.assertIsNone(hb.pads(self.hidraw)[GREY].battery)
         self.assertEqual(hb.pads(self.tmp / "nowhere"), {})
+
+    def test_a_device_name_that_is_not_utf_8(self):
+        self.pad(2, GREY)
+        keyboard = self.hidraw / "hidraw4" / "device"
+        keyboard.mkdir(parents=True)
+        (keyboard / "uevent").write_bytes(b"HID_ID=0003:0000046D:0000C31C\nHID_NAME=Cl\xe9 USB\nHID_UNIQ=\n")
+        self.d.mic_scan()  # on every box, every PADS_EVERY s, the microphone on or off
+        self.assertEqual(self.state_of(), "off")
+        self.assertEqual(self.d.timers["mic"][0], self.clock.t + hb.PADS_EVERY)
 
     def test_hidraw_holders(self):
         self.holder(101, "/dev/hidraw2")

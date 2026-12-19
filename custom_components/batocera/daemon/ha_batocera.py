@@ -164,10 +164,12 @@ VERSION = read_version()
 
 
 def read_conf(path):
-    """Parse key=value lines, ignoring blanks and # comments."""
+    """Parse key=value lines, ignoring blanks and # comments. A byte that
+    is not UTF-8 is read as U+FFFD: some of these files are written by a
+    device (a pad's uevent and its HID_NAME)."""
     conf = {}
     try:
-        lines = Path(path).read_text().splitlines()
+        lines = Path(path).read_bytes().decode(errors="replace").splitlines()
     except OSError:
         return conf
     for line in lines:
