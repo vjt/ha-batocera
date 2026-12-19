@@ -881,12 +881,22 @@ class MicTest(MicCase):
         self.assertEqual(logs.output, [f"INFO:ha-batocera:reader of {GREY} ended (busy): rc 0"])
         first.terminate.assert_called_once()
         self.assertEqual(self.state_of(), "busy")
+        self.step(hb.MIC_SCAN)  # still held: no reader starts
+        self.assertEqual(len(self.readers.nodes), 1)
+        self.assertEqual(self.state_of(), "busy")
         shutil.rmtree(self.proc / "900")
         shutil.rmtree(self.proc / "4242")  # gone with the reader that was ended
         with self.assertLogs(hb.log, "INFO"):
             self.step(hb.MIC_SCAN)
         self.assertEqual(len(self.readers.nodes), 2)
         self.assertEqual(self.state_of(), "listening")
+
+    def test_a_pad_held_open_starts_no_reader(self):
+        self.pad(2, GREY)
+        self.holder(900, "/dev/hidraw2")
+        self.mic()
+        self.assertEqual(self.readers.nodes, [])
+        self.assertEqual(self.state_of(), "busy")
 
     def test_a_game_start_looks_at_once(self):
         with self.assertLogs(hb.log, "INFO"):
