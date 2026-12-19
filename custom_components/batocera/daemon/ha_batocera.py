@@ -1528,7 +1528,10 @@ class Daemon:
 
     def end_reader(self, pad, why):
         """End a pad's reader, which turns the microphone off on its way
-        out: SIGTERM, READER_GRACE s, then SIGKILL."""
+        out: SIGTERM, READER_GRACE s, then SIGKILL. Any end but status 0
+        (killed here, or dead by itself before it was asked, its goodbye
+        then dropped by mic_gone) may have left the microphone on: the
+        daemon sends the off report too."""
         reader, errors = self.drop_reader(pad)
         reader.terminate()
         try:
@@ -1536,6 +1539,7 @@ class Daemon:
         except subprocess.TimeoutExpired:
             reader.kill()
             rc = reader.wait()
+        if rc:
             self.turn_off_mic(pad, reader.args[-1])
         log.info("reader of %s ended (%s): %s", pad, why, exit_text(rc, errors))
 

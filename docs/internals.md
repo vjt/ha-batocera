@@ -82,10 +82,12 @@ flowchart LR
   missed, and whether the pad's mute button is on. No audio leaves the
   reader process: the daemon, the logs and the broker only ever see those
   numbers. The reader turns the microphone off when it ends, on SIGTERM, on
-  a closed pipe or on an error. When it was killed or died before it could,
-  the daemon sends the off report itself (to the pad's own node only), as a
-  pad left streaming would fill a process that holds its node with audio it
-  takes for input. A reader that ends by itself, or that cannot be started
+  a closed pipe or on an error, but a reader killed or dead may not have:
+  after a reader that ended by itself, and after one the daemon ended that
+  did not end with status 0, the daemon sends the off report itself (to
+  the pad's own node only, while the driver is proven), as a pad left
+  streaming would fill a process that holds its node with audio it takes
+  for input. A reader that ends by itself, or that cannot be started
   (a warning in the log), is not started again for 30 seconds (`failed`).
 - The daemon turns a microphone on only when the pads' driver is proven to
   ignore its reports, else they are taken for input. The proof is the

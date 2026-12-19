@@ -898,10 +898,13 @@ class MicTest(MicCase):
 
     def test_off_ends_the_readers_and_restores_the_button(self):
         reader = self.listen()
+        node = Path(self.node(2))
+        node.touch()
         with self.assertLogs(hb.log, "INFO") as logs:
             self.d.on_mqtt("batocera/test/mic (null)")
         self.assertEqual(logs.output, [f"INFO:ha-batocera:reader of {GREY} ended (off): rc 0"])
         reader.terminate.assert_called_once()
+        self.assertEqual(node.read_bytes(), b"")  # status 0: it turned the microphone off itself
         self.assertEqual(self.state_of(), "off")
         self.assertEqual(self.param.read_text(), "N\n")
         self.assertFalse(self.kept.exists())
@@ -926,6 +929,19 @@ class MicTest(MicCase):
         reader.kill.assert_called_once()
         self.assertEqual(self.d.readers, {})
         self.assertEqual(node.read_bytes(), OFF)  # killed, it could not: the daemon did
+
+    def test_a_reader_dead_before_it_is_ended_gets_the_off_report(self):
+        reader = self.listen()
+        node = Path(self.node(2))
+        node.touch()
+        reader.wait.return_value = -11  # dead by itself, its goodbye not yet heard
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.on_mqtt("batocera/test/mic (null)")
+        reader.kill.assert_not_called()
+        self.assertEqual(node.read_bytes(), OFF)
+        with self.assertNoLogs(hb.log):
+            self.d.mic_gone((GREY, reader))  # the goodbye, of a reader no longer the pad's: dropped
+        self.assertEqual(node.read_bytes(), OFF)
 
     def test_a_stock_driver_gets_no_off_report(self):
         reader = self.listen()
