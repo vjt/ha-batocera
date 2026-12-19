@@ -246,6 +246,14 @@ class VersionTest(unittest.TestCase):
         self.assertIn(f"/ha-batocera/{tag}/get.sh", (repo / "README.md").read_text())
 
 
+class InstallTest(unittest.TestCase):
+    def test_what_the_daemon_imports_is_installed_before_it(self):
+        script = (DAEMON / "install.sh").read_text()
+        at = {name: script.index(f'install -m 755 "$SRC/{name}"') for name in ("mic.py", "overlay.py",
+                                                                               "ha_batocera.py")}
+        self.assertLess(max(at["mic.py"], at["overlay.py"]), at["ha_batocera.py"])
+
+
 class GameIdTest(unittest.TestCase):
     def test_md5_of_the_path(self):
         # The same id names the game in the catalog and while it runs.
