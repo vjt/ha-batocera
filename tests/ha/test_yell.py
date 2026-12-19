@@ -325,7 +325,7 @@ async def test_a_yell_counts_and_fires_the_event(hass, mqtt_mock, setup):
     assert [e.data for e in events] == [{
         "entry_id": setup.entry_id, "name": "Arcade", "action": "detected", "count": 1,
         "pad": GREY, "levels": [-15.0] * 8, "threshold": -25}]
-    assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T18:00:05+00:00"
+    assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T10:00:05-08:00"
 
 
 @pytest.mark.usefixtures("entity_registry_enabled_by_default")
@@ -388,7 +388,7 @@ async def test_the_count_starts_over_at_midnight(hass, mqtt_mock, entry, freezer
     # And with no yell at all, the clock does it.
     await advance(hass, freezer, hours=24)
     assert count(hass) == 0
-    assert hass.states.get(YELLS).attributes["last"] == "2026-03-03T08:00:20+00:00"
+    assert hass.states.get(YELLS).attributes["last"] == "2026-03-03T00:00:20-08:00"
 
 
 @pytest.mark.usefixtures("entity_registry_enabled_by_default")
@@ -401,7 +401,7 @@ async def test_the_clock_alone_starts_the_count_over(hass, mqtt_mock, entry, fre
     assert count(hass) == 1
     await advance(hass, freezer, minutes=1)
     assert count(hass) == 0
-    assert hass.states.get(YELLS).attributes["last"] == "2026-03-03T07:59:31+00:00"
+    assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T23:59:31-08:00"
 
 
 @pytest.mark.usefixtures("entity_registry_enabled_by_default")
@@ -419,7 +419,7 @@ async def test_reset_yells(hass, mqtt_mock, setup, hass_admin_user, kid):
     assert count(hass) == 3
     await press_reset(hass, hass_admin_user)
     assert count(hass) == 0
-    assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T18:00:25+00:00"
+    assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T10:00:25-08:00"
     await yell(hass, "2026-03-02T18:00:25+00:00")  # the same one again: still nothing
     assert count(hass) == 0
 
@@ -449,7 +449,7 @@ async def test_the_count_survives_a_restart(hass, mqtt_mock, entry, hass_storage
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert count(hass) == expected
-    assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T17:00:00+00:00"
+    assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T09:00:00-08:00"
     await said(hass, grey="off")
     hass.config_entries.async_update_entry(entry, options={"mic_pads": [GREY]})
     await call(hass, "switch", "turn_on", SWITCH)

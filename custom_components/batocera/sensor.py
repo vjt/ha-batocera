@@ -9,6 +9,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, Sen
 from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from . import BatoceraConfigEntry
 from .box import Box
@@ -85,4 +86,4 @@ class YellsToday(BatoceraEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, str | None]:
         last = self.box.yell_last
-        return {"last": last.isoformat() if last else None}
+        return {"last": dt_util.as_local(last).isoformat() if last else None}
