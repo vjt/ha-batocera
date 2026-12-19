@@ -130,7 +130,8 @@ def event(obj, opcode, *args):
 class FakeCompositor(threading.Thread):
     """One client on a Unix socket: its requests parsed with REQUESTS and kept as
     (interface, request, arguments, time.monotonic()), ("client", "hung up", ()) when it closes the connection, the
-    descriptors it passes in `fds`. From the request named `mute` on, it answers nothing: connected but silent."""
+    descriptors it passes in `fds`; `configured`, the time.monotonic() before it sent the surface's configure. From
+    the request named `mute` on, it answers nothing: connected but silent."""
 
     def __init__(self, path, without=None, error=None, mute=None):
         super().__init__(daemon=True)
@@ -141,7 +142,7 @@ class FakeCompositor(threading.Thread):
         self.requests, self.fds, self.passed = [], [], []
         self.changed = threading.Condition()
         self.layer = None
-        self.configured = False
+        self.configured = None
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(path)
         self.listener.listen(1)
@@ -232,8 +233,8 @@ class FakeCompositor(threading.Thread):
                 conn.sendall(event(1, 0, args[0], 0, self.error))
                 return False
             self.layer = args[0]
-        elif (interface, request) == ("wl_surface", "commit") and self.layer and not self.configured:
-            self.configured = True  # the first commit of the surface given the layer's role
+        elif (interface, request) == ("wl_surface", "commit") and self.layer and self.configured is None:
+            self.configured = time.monotonic()  # the first commit of the surface given the layer's role
             conn.sendall(event(self.layer, 0, 7, 640, 360))
         return True
 
@@ -319,9 +320,11 @@ class OverlayTest(unittest.TestCase):
         with mmap.mmap(fake.fds[0], 921600, prot=mmap.PROT_READ) as pixels:
             for (x, y), colour in PIXELS_640_BY_360.items():
                 self.assertEqual(px(pixels, 640, x, y), colour, (x, y))
+        # The triangle is shown after the configure left the fake, and stays 1 s: the hang-up, however late the
+        # fake heard it, comes at least 1 s after the configure, both on the fake's own clock.
         times = {r[:2]: r[3] for r in fake.requests}  # the last of each: the second commit
-        shown = times[("client", "hung up")] - times[("wl_surface", "commit")]
-        self.assertTrue(1 <= shown <= 3, shown)
+        self.assertGreaterEqual(times[("client", "hung up")] - fake.configured, 1)
+        self.assertLessEqual(times[("client", "hung up")] - times[("wl_surface", "commit")], 3)
 
     def test_stdin_closed_clears_at_once(self):
         fake = self.compositor()
