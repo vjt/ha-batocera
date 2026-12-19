@@ -50,6 +50,17 @@ def no_dashboard(hass):
 
 
 @pytest.fixture
+def entity_registry_enabled_by_default():
+    """Entities that are disabled by default are enabled, as Home Assistant's
+    own tests do it (pytest-homeassistant-custom-component does not ship it).
+    Used as a mark, so that it is set up before the entry."""
+    with patch(
+        "homeassistant.helpers.entity.Entity.entity_registry_enabled_default", return_value=True
+    ) as patched:
+        yield patched
+
+
+@pytest.fixture
 def entry(hass):
     entry = MockConfigEntry(domain=DOMAIN, title="Arcade", data={CONF_TOPIC: TOPIC}, unique_id=TOPIC)
     entry.add_to_hass(hass)
