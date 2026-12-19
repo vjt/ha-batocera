@@ -267,7 +267,7 @@ def _warn_about_stock_driver(hass: HomeAssistant, entry: ConfigEntry, box: Box) 
     driver is stock: it reads the microphone reports as stick and button
     input. It only explains what is missing: the box's kernel is the
     owner's."""
-    shown = False
+    shown: bool | None = None
 
     @callback
     def check() -> None:

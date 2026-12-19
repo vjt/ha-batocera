@@ -528,3 +528,16 @@ async def test_a_stock_driver_is_a_repair_while_the_toggle_is_on(hass, mqtt_mock
     assert driver_issue(hass, setup) is not None
     await hass.config_entries.async_remove(setup.entry_id)
     assert driver_issue(hass, setup) is None
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_a_repair_left_by_an_earlier_load_goes(hass, mqtt_mock, setup, freezer):
+    await said(hass, driver="stock", grey="off")
+    await pick(hass, setup, GREY)
+    await call(hass, "switch", "turn_on", SWITCH)
+    await advance(hass, freezer, seconds=5)  # the store is written
+    assert driver_issue(hass, setup) is not None
+    assert await hass.config_entries.async_reload(setup.entry_id)
+    await hass.async_block_till_done()
+    await said(hass, driver="ok", grey="off")  # the driver was put right meanwhile
+    assert driver_issue(hass, setup) is None
