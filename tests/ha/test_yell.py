@@ -197,6 +197,11 @@ async def test_only_admins_change_the_microphone(
         )
         await hass.async_block_till_done()
 
+    # Rights come first: with no report and no pad, it would be refused as mic_no_daemon.
+    hass.config_entries.async_update_entry(setup, options={"control_users": [kid.id]})
+    with pytest.raises(Unauthorized):
+        await change_as(kid, "switch", "turn_on", SWITCH)
+
     await said(hass, grey="off")
     hass.config_entries.async_update_entry(
         setup, options={"control_users": [kid.id], "mic_pads": [GREY]}
