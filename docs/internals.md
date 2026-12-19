@@ -113,14 +113,16 @@ flowchart LR
   daemon looks at every process's descriptors on each look and, while one
   holds the node (an emulator, another reader of the box), the pad is `busy`
   and has no reader. The pad is read again when the holder lets go. A
-  descriptor holds the node when it has the node's own inode open, told
-  from the kernel's own records in `/proc` (the descriptor's `fdinfo`, the
-  process's `mountinfo`) and never by touching the file a descriptor has
-  open, so a hung network mount cannot stall the look. The box's `/dev`
-  bound into a chroot or a container counts, by whatever path; a node made
-  apart with `mknod` (as Docker's `--device` does) is another inode and
-  does not. On a kernel whose `fdinfo` has no inode number, the
-  descriptor's path is compared instead. The daemon runs as root, which
+  descriptor holds the node when its path is the node's, or when it has
+  the node's own inode open, told from the kernel's own records in `/proc`
+  (the descriptor's link and `fdinfo`, the process's `mountinfo`): the
+  file a descriptor has open is never touched, so a hung network mount
+  cannot stall the look. The inode finds the box's `/dev` bound into a
+  chroot, by whatever path; the path finds a node a container made apart
+  with `mknod` under the same name (as Docker's `--device` does), and
+  serves a kernel whose `fdinfo` has no inode number. A node of the same
+  name that is another device makes the pad `busy` for nothing, the safe
+  side. The daemon runs as root, which
   sees every process's descriptors; a process whose descriptors it still
   cannot see (a security module's rule) is taken for no holder, said in the
   log at debug level. A daemon that is not root would take every process it

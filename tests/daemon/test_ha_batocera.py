@@ -869,8 +869,19 @@ class MicTest(MicCase):
         self.pad(2, GREY)
         node = os.stat(self.node(2))
         other = os.makedev(os.major(node.st_dev), os.minor(node.st_dev) + 1)
-        fd_entry(self.proc, 900, 3, self.node(2), other, node.st_ino)  # even by the node's name
+        fd_entry(self.proc, 900, 3, self.tmp / "elsewhere" / "file", other, node.st_ino)
         self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {})
+
+    def test_a_pad_held_in_a_container_by_its_name_is_busy(self):
+        self.pad(2, GREY)
+        node = os.stat(self.node(2))
+        # Docker's --device: a node of its own, made with mknod on the
+        # container's /dev (another mount, another inode), by the same name.
+        other = os.makedev(os.major(node.st_dev), os.minor(node.st_dev) + 1)
+        fd_entry(self.proc, 900, 3, self.node(2), other, node.st_ino + 1)
+        self.mic()
+        self.assertEqual(self.readers.nodes, [])
+        self.assertEqual(self.state_of(), "busy")
 
     def test_a_kernel_without_ino_in_fdinfo_compares_the_links(self):
         self.pad(2, GREY)
@@ -881,11 +892,12 @@ class MicTest(MicCase):
 
     def test_what_goes_away_meanwhile_holds_nothing(self):
         self.pad(2, GREY)
-        self.holder(900, self.node(2))
-        (self.proc / "900" / "fdinfo" / "3").unlink()  # the descriptor closed after the listing
-        self.holder(901, self.node(2))
+        bound = self.tmp / "chroot" / "dev" / "hidraw2"  # by another path: told by the inode alone
+        self.holder(900, self.node(2), via=bound)
+        (self.proc / "900" / "fdinfo" / "3").unlink()  # the descriptor closed after its link was read
+        self.holder(901, self.node(2), via=bound)
         (self.proc / "901" / "mountinfo").unlink()  # the process gone after its descriptors were read
-        self.holder(902, self.node(2))
+        self.holder(902, self.node(2), via=bound)
         self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {self.node(2): {902}})
 
     def test_no_descriptor_is_followed_to_its_file(self):

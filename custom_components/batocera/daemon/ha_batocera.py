@@ -1036,15 +1036,17 @@ def hidraw_holders(nodes, proc=PROC):
     """Each of the nodes given (a pad's hidraw node) -> the pids that hold
     it open, in one pass over every process's descriptors.
 
-    A descriptor holds a node when it has the node's own inode open: its
-    fdinfo's ino is the node's inode number, its mnt_id a mount of the
-    node's filesystem (that mount's major:minor in the process's mountinfo
-    is the node's st_dev). All of it is the kernel's bookkeeping under
-    /proc: the file a descriptor has open is never touched, so a hung
-    network mount stalls no look. The box's /dev bound into a chroot or a
-    container is the same inode, by whatever path; a node made apart with
-    mknod is another. Where fdinfo has no ino (an older kernel), the
-    descriptor's link is compared with the node's path instead.
+    A descriptor holds a node when its link reads the node's path, or when
+    it has the node's own inode open: its fdinfo's ino is the node's inode
+    number, its mnt_id a mount of the node's filesystem (that mount's
+    major:minor in the process's mountinfo is the node's st_dev). All of it
+    is the kernel's bookkeeping under /proc: the file a descriptor has open
+    is never touched, so a hung network mount stalls no look. The inode
+    finds the box's /dev bound into a chroot, by whatever path; the path
+    finds a node a container made apart with mknod under the same name (as
+    Docker's --device does), and where fdinfo has no ino (an older kernel).
+    The path may count a node of the same name that is another device:
+    the pad is then busy for nothing, the safe side.
 
     A process gone meanwhile, or a descriptor closed, holds nothing. One
     whose descriptors cannot be seen (EACCES) is unknown. The daemon runs
@@ -1078,21 +1080,18 @@ def hidraw_holders(nodes, proc=PROC):
             continue
         mounts = None  # its mountinfo, read once a descriptor may be a node
         for fd in fds:
-            info = proc_bytes(f"{proc}/{name}/fdinfo/{fd}", 4096)  # its first lines are enough
-            if info is None:  # closed meanwhile
+            try:
+                node = paths.get(os.readlink(f"{proc}/{name}/fd/{fd}"))
+            except OSError:  # closed meanwhile
                 continue
-            mount, inode = FDINFO_MOUNT.search(info), FDINFO_INODE.search(info)
-            if not (mount and inode):  # no ino from this kernel: the link's text
-                try:
-                    node = paths.get(os.readlink(f"{proc}/{name}/fd/{fd}"))
-                except OSError:
+            if node is None:
+                info = proc_bytes(f"{proc}/{name}/fdinfo/{fd}", 4096)  # its first lines are enough
+                mount, inode = info and FDINFO_MOUNT.search(info), info and FDINFO_INODE.search(info)
+                if not (mount and inode and int(inode[1]) in inodes):
                     continue
-            elif int(inode[1]) in inodes:
                 if mounts is None:
                     mounts = mount_devices(proc_bytes(f"{proc}/{name}/mountinfo") or b"")
                 node = wanted.get((mounts.get(int(mount[1])), int(inode[1])))
-            else:
-                continue
             if node is not None:
                 holders.setdefault(node, set()).add(pid)
     if unseen and os.geteuid() == 0:
