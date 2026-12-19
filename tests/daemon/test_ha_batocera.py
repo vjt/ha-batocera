@@ -3213,6 +3213,21 @@ class ServeTest(TempDirTest):
         self.thread = threading.Thread(target=lambda: None)  # nothing left to stop
         self.thread.start()
 
+    def test_leaving_says_offline_even_when_the_microphones_fail_to_end(self):
+        self.d.mic_end = mock.Mock(side_effect=RuntimeError("a bug"))
+        sub = self.serve()
+        self.d.inbox.put((None, Stop()))
+        self.thread.join(10)
+        self.assertFalse(self.thread.is_alive())
+        self.assertEqual(repr(self.error), "RuntimeError('a bug')")
+        self.d.mic_end.assert_called_once()
+        self.assertTrue(sub.gone)
+        self.assertEqual(self.run.published()[-2:], [("batocera/test/state", "off"),
+                                                    ("batocera/test/availability", "offline")])
+        self.assertFalse((self.tmp / "events.fifo").exists())
+        self.thread = threading.Thread(target=lambda: None)  # nothing left to stop
+        self.thread.start()
+
     def test_mosquitto_sub_gone_is_started_again(self):
         first = self.serve()
         # The clock moves: the catalog is due meanwhile, and says so too.

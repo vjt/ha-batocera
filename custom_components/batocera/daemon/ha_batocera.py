@@ -2274,15 +2274,17 @@ class Daemon:
                 self.run_timers()
                 self.tick()
         finally:
-            self.mic_end()
-            self.stopping = True
-            if sub:
-                sub.terminate()
-                sub.wait()
-            self.pub("screen", "")  # the box is going away: no stale screen
-            self.pub("state", "off")
-            self.pub("availability", "offline")
-            fifo.unlink(missing_ok=True)
+            try:
+                self.mic_end()
+            finally:  # what mic_end() raises still leaves the box offline
+                self.stopping = True
+                if sub:
+                    sub.terminate()
+                    sub.wait()
+                self.pub("screen", "")  # the box is going away: no stale screen
+                self.pub("state", "off")
+                self.pub("availability", "offline")
+                fifo.unlink(missing_ok=True)
 
 
 def main():
