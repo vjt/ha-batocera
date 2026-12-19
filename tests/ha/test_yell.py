@@ -326,7 +326,7 @@ async def test_deleting_the_box_turns_its_microphone_off(
 
 async def yell(hass, at, pad=GREY, levels=(-15.0,) * 8):
     payload = {"at": at, "pad": pad, "levels": list(levels), "threshold": -25}
-    fire(hass, "yell", payload if isinstance(payload, str) else json.dumps(payload))
+    fire(hass, "yell", json.dumps(payload))
     await hass.async_block_till_done()
 
 
