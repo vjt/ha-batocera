@@ -1191,6 +1191,25 @@ class MicTest(MicCase):
         self.step(hb.MIC_SCAN)
         self.assertEqual(self.state_of(), "listening")  # until its own line says otherwise
 
+    def test_a_reader_that_hears_nothing_is_warned_of_once(self):
+        reader = self.listen()
+        with self.assertNoLogs(hb.log):
+            self.d.on_mic((GREY, reader, "-inf -inf 0 0 1 0"))  # muted: no audio is right
+            self.d.on_mic((GREY, reader, "-50.0 -40.0 99 0 0 0"))
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.on_mic((GREY, reader, "-inf -inf 0 0 0 0"))  # nothing streamed
+            self.d.on_mic((GREY, reader, "-inf -inf 0 0 ? 0"))
+            self.d.on_mic((GREY, reader, "-inf -inf 0 0 0 87"))  # every report failed
+        self.assertEqual(logs.output, [f"WARNING:ha-batocera:reader of {GREY}: no audio decoded in a "
+                                       "second, 0 reports would not decode"])
+        with self.assertLogs(hb.log, "INFO"):  # off, then on again: a reader of its own
+            self.d.on_mqtt("batocera/test/mic (null)")
+            self.mic()
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.on_mic((GREY, self.readers.started[-1][0], "-inf -inf 0 0 0 99"))
+        self.assertEqual(logs.output, [f"WARNING:ha-batocera:reader of {GREY}: no audio decoded in a "
+                                       "second, 99 reports would not decode"])
+
     def test_leaving_ends_the_readers(self):
         reader = self.listen()
         with self.assertLogs(hb.log, "INFO") as logs:

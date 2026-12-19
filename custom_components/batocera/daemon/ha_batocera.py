@@ -1157,6 +1157,7 @@ class Daemon:
         self.readers = {}     # pad id -> (its mic.py, its stderr file)
         self.windows = {}     # pad id -> the levels kept for a yell, oldest first
         self.muted = {}       # pad id -> whether its reader's last line said muted
+        self.unheard = set()  # pads whose reader said a second without audio: warned once
         self.deaf_until = 0.0  # no yell is heard until then: one was
         self.overlay = None   # the warning triangle: (overlay.py, its stderr file)
         self.failed = {}      # pad id -> when its reader ended by itself
@@ -1511,10 +1512,12 @@ class Daemon:
     def on_mic(self, item):
         """A reader's line, (pad, reader, line). Only the pad's reader now
         is heard: a line queued before end_reader comes after it, and is
-        dropped. The level goes to mic_log, its muted to self.muted. While
-        deaf, after a yell or while a sentence plays, every window is
-        emptied; else the RMS joins the pad's window of the last `window`
-        seconds, and `need` of them above the threshold are a yell."""
+        dropped. The level goes to mic_log, its muted to self.muted. A
+        second without audio decoded, the pad not muted, is warned of once
+        per reader: its silence is no room's. While deaf, after a yell or
+        while a sentence plays, every window is emptied; else the RMS joins
+        the pad's window of the last `window` seconds, and `need` of them
+        above the threshold are a yell."""
         pad, reader, line = item
         if self.readers.get(pad, (None,))[0] is not reader:
             return
@@ -1524,6 +1527,10 @@ class Daemon:
             return
         mic_log.info("%s %.1f %.1f %d %d", pad, level.rms, level.peak, level.frames, level.lost)
         self.muted[pad] = level.muted
+        if level.frames == 0 and level.muted is not True and pad not in self.unheard:
+            self.unheard.add(pad)
+            log.warning("reader of %s: no audio decoded in a second, %d reports would not decode",
+                        pad, level.failed)
         if self.now() < self.deaf_until or self.saying:
             self.windows.clear()
             return
@@ -1536,6 +1543,7 @@ class Daemon:
         """A pad's reader taken out, with what it said: (reader, its stderr file)."""
         self.windows.pop(pad, None)
         self.muted.pop(pad, None)  # the next reader's own line says
+        self.unheard.discard(pad)
         return self.readers.pop(pad)
 
     def mic_gone(self, item):

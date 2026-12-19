@@ -82,9 +82,11 @@ flowchart LR
   `-53.3 -30.1 99 0 0 0`: RMS and peak in dBFS (one decimal, `-inf` for
   silence), the audio reports decoded and missed, whether the pad's mute
   button is on (`1`, `0`, `?` until the pad says), and the audio reports
-  heard that would not decode. No audio leaves the
-  reader process: the daemon, the logs and the broker only ever see those
-  numbers. The reader turns the microphone off when it ends, on SIGTERM, on
+  heard that would not decode. A line with no audio decoded while the pad
+  is not muted (the pad sends nothing, or nothing that decodes) is warned
+  of in the log once per reader: that silence is not the room's. No audio
+  leaves the reader process: the daemon, the logs and the broker only ever
+  see those numbers. The reader turns the microphone off when it ends, on SIGTERM, on
   a closed pipe or on an error, but a reader killed or dead may not have:
   after a reader that ended by itself, and after one the daemon ended that
   did not end with status 0, the daemon sends the off report itself (to
