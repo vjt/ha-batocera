@@ -3,7 +3,8 @@
 shut the box down when asked, tell how to wake it, and say what Home
 Assistant sends on the box's audio output.
 It also listens to how loud the pads Home Assistant names are, through
-mic.py: loudness only, never the audio.
+mic.py: loudness only, never the audio. A room loud for long is a yell:
+published, and a warning triangle drawn on the screen by overlay.py.
 
 Standard library only. The broker is reached through the mosquitto_pub and
 mosquitto_sub binaries that Batocera ships; their options (host, port,
@@ -19,6 +20,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -33,8 +35,10 @@ import unicodedata
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from stat import S_ISREG
 from typing import NamedTuple
@@ -138,8 +142,15 @@ PADS_EVERY = 60         # the same while none is: the pads and their batteries
 MIC_RETRY = 30          # seconds before a reader that ended by itself is started again
 READER_GRACE = 2        # seconds a reader gets to turn its microphone off and leave
 WINDOW_MAX = 60         # the most seconds of levels a yell is told by
+MIC_DEAF = 30           # seconds after a yell when no other is heard
+WARN_SECONDS = 6        # seconds the warning triangle stays on the screen
+MIC_LOG_MAX = 5 * 1024 * 1024  # bytes of levels in a file; two files, the older one .1
 
 log = logging.getLogger("ha-batocera")
+# The levels, a line a second per pad that listens: for calibration, in a
+# file of their own (main), never in the daemon's log.
+mic_log = logging.getLogger("ha-batocera.mic")
+mic_log.propagate = False
 
 
 def read_version():
@@ -1038,6 +1049,35 @@ def mic_config(payload):
     return None
 
 
+class Level(NamedTuple):
+    """One second of a pad's microphone, as its reader tells it."""
+    rms: float          # dBFS; -inf: nothing heard
+    peak: float         # dBFS
+    frames: int         # audio reports decoded
+    lost: int           # audio reports missed
+    muted: "bool | None"  # None: no state report said yet
+
+
+def mic_level(line):
+    """A reader's line, "<rms> <peak> <frames> <lost> <muted>" (mic.py's
+    Meter.line), as a Level; None when it is not one."""
+    words = line.split()
+    if len(words) != 5 or words[4] not in ("0", "1", "?"):
+        return None
+    try:
+        return Level(float(words[0]), float(words[1]), int(words[2]), int(words[3]),
+                     None if words[4] == "?" else words[4] == "1")
+    except ValueError:
+        return None
+
+
+def mic_log_handler(path):
+    """Where mic_log writes: path, and path.1 when it is full."""
+    handler = RotatingFileHandler(path, maxBytes=MIC_LOG_MAX, backupCount=1)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    return handler
+
+
 class Daemon:
     def __init__(self, base, env, run=subprocess.run, now=time.time, es=None,
                  settings=es_settings, hotkeys=HOTKEYS, screen_every=SCREEN_EVERY,
@@ -1087,8 +1127,10 @@ class Daemon:
         self.public_web = None  # what public_web_access says on the broker
         self.mic = None       # what Home Assistant says on <base>/mic (mic_config); None: off
         self.readers = {}     # pad id -> (its mic.py, its stderr file)
-        self.windows = {}     # pad id -> the levels kept for a yell
+        self.windows = {}     # pad id -> the levels kept for a yell, oldest first
         self.muted = {}       # pad id -> whether its reader's last line said muted
+        self.deaf_until = 0.0  # no yell is heard until then: one was
+        self.overlay = None   # the warning triangle: (overlay.py, its stderr file)
         self.failed = {}      # pad id -> when its reader ended by itself
         self.opus = None      # whether mic.py decodes on this box, once asked
         self.driver_warned = False  # a refusal of the driver is in the log
@@ -1424,9 +1466,34 @@ class Daemon:
                 self.inbox.put((self.on_mic, (pad, reader, line)))
         self.inbox.put((self.mic_gone, (pad, reader)))
 
+    def on_mic(self, item):
+        """A reader's line, (pad, reader, line). Only the pad's reader now
+        is heard: a line queued before end_reader comes after it, and is
+        dropped. The level goes to mic_log, its muted to self.muted. While
+        deaf, after a yell or while a sentence plays, every window is
+        emptied; else the RMS joins the pad's window of the last `window`
+        seconds, and `need` of them above the threshold are a yell."""
+        pad, reader, line = item
+        if self.readers.get(pad, (None,))[0] is not reader:
+            return
+        level = mic_level(line)
+        if level is None:
+            log.warning("reader of %s: not a level: %.80r", pad, line)
+            return
+        mic_log.info("%s %.1f %.1f %d %d", pad, level.rms, level.peak, level.frames, level.lost)
+        self.muted[pad] = level.muted
+        if self.now() < self.deaf_until or self.saying:
+            self.windows.clear()
+            return
+        window = self.windows.setdefault(pad, deque(maxlen=self.mic["window"]))
+        window.append(level.rms)
+        if sum(rms > self.mic["threshold"] for rms in window) >= self.mic["need"]:
+            self.yell(pad)
+
     def drop_reader(self, pad):
         """A pad's reader taken out, with what it said: (reader, its stderr file)."""
         self.windows.pop(pad, None)
+        self.muted.pop(pad, None)  # the next reader's own line says
         return self.readers.pop(pad)
 
     def mic_gone(self, item):
@@ -1476,12 +1543,75 @@ class Daemon:
         finally:
             os.close(fd)
 
+    def yell(self, pad):
+        """The pad's window is a yell: told to Home Assistant (not
+        retained: it is an event), the triangle drawn, every window emptied
+        and nothing heard for MIC_DEAF s."""
+        window = list(self.windows[pad])
+        self.pub("yell", json.dumps({
+            "at": iso(self.now()),
+            "pad": pad,
+            "levels": [rms if math.isfinite(rms) else None for rms in window],  # null: silence
+            "threshold": self.mic["threshold"],
+        }), retain=False)
+        self.warn(WARN_SECONDS)
+        self.windows.clear()
+        self.deaf_until = self.now() + MIC_DEAF
+        log.info("yell from %s: %s", pad, " ".join(f"{rms:.1f}" for rms in window))
+
+    def warn(self, seconds):
+        """The warning triangle on the screen for that many seconds, by the
+        overlay, started when none runs. Nothing here waits for it: its
+        stdin never blocks, and a line it cannot take is dropped."""
+        self.overlaid()  # one that has ended is reaped: another starts
+        if self.overlay is None:
+            try:
+                self.overlay = self.spawn_overlay()
+            except OSError as err:
+                log.warning("triangle: %s", err)
+                return
+        try:
+            sent = self.overlay[0].stdin.write(f"warn {seconds}\n".encode())
+        except OSError as err:  # it ended meanwhile: overlaid() tells how
+            log.warning("triangle: %s", err)
+            return
+        if sent is None:  # its pipe is full: stuck before reading it
+            log.warning("triangle: the overlay reads no more")
+
+    def spawn_overlay(self):
+        """overlay.py on the compositor: its commands on a pipe that never
+        blocks, its stderr in an unnamed file, read once it has ended."""
+        errors = tempfile.TemporaryFile()
+        try:
+            overlay = subprocess.Popen([sys.executable, str(OVERLAY)], stdin=subprocess.PIPE,
+                                       stdout=subprocess.DEVNULL, stderr=errors,
+                                       env={**WAYLAND, **self.env}, bufsize=0)
+        except OSError:
+            errors.close()
+            raise
+        os.set_blocking(overlay.stdin.fileno(), False)  # a write says None instead of waiting
+        return overlay, errors
+
+    def overlaid(self):
+        """Once the overlay is done: a failed one says why."""
+        if not self.overlay or (rc := self.overlay[0].poll()) is None:
+            return
+        overlay, errors = self.overlay
+        self.overlay = None
+        overlay.stdin.close()
+        ended = exit_text(rc, errors)
+        if rc:
+            log.warning("triangle: %s", ended)
+
     def mic_end(self):
         """The daemon leaving: every reader ended, the mute button's
-        parameter put back, and mic_state said once more, every pad off."""
+        parameter put back, mic_state said once more, every pad off, and
+        the overlay's stdin closed: it leaves at EOF, nothing waits."""
         for pad in list(self.readers):
             self.end_reader(pad, "leaving")
         self.restore_mute_button()
+        if self.overlay:
+            self.overlay[0].stdin.close()
         if self.mic_sent is not None:
             state = json.loads(self.mic_sent)
             for pad in state["pads"]:
@@ -2025,6 +2155,7 @@ class Daemon:
             log.info("launcher %d is gone", self.game["pid"])
             self.end()
         self.said()
+        self.overlaid()
 
     # --- main loop --------------------------------------------------------
 
@@ -2137,6 +2268,9 @@ class Daemon:
 def main():
     logging.basicConfig(level=logging.INFO, filename=os.environ.get("HA_BATOCERA_LOG"),
                         format="%(asctime)s %(levelname)s %(message)s")
+    if os.environ.get("HA_BATOCERA_LOG"):  # without it, the levels go nowhere
+        mic_log.addHandler(mic_log_handler(
+            Path(os.environ["HA_BATOCERA_LOG"]).with_name("ha-batocera-mic.log")))
     conf = read_conf(HOME / "ha-batocera.conf")
     device = conf.get("device") or socket.gethostname().lower()
     base = f"{conf.get('topic_prefix', 'batocera')}/{device}"

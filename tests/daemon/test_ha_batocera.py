@@ -7,6 +7,7 @@ import base64
 import gzip
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -682,6 +683,27 @@ class Readers:
             self.hang_up(reader)
 
 
+class Overlays:
+    """Stands in for Daemon.spawn_overlay. Each overlay runs (poll None)
+    until the test says how it ended; what is written to any stdin is in
+    written, in order. Set fail to what starting one raises."""
+
+    def __init__(self):
+        self.started = []  # (overlay, its stderr file)
+        self.written = []
+        self.fail = None
+
+    def __call__(self):
+        if self.fail:
+            raise self.fail
+        overlay = mock.Mock()
+        overlay.poll.return_value = None
+        overlay.stdin.write.side_effect = lambda data: self.written.append(data) or len(data)
+        errors = io.BytesIO()
+        self.started.append((overlay, errors))
+        return overlay, errors
+
+
 class MicCase(TempDirTest):
     """A daemon over fake pads (hidraw, and their nodes under dev),
     processes (proc) and the mute button's parameter, its readers faked. No
@@ -1004,10 +1026,22 @@ class MicTest(MicCase):
         self.assertEqual(checks, [[sys.executable, str(hb.MIC), "--check"]])
 
     def test_muted_is_said(self):
-        self.listen()
-        self.d.muted[GREY] = True
+        reader = self.listen()
+        self.d.on_mic((GREY, reader, "-inf -inf 0 0 ?"))  # no state report yet
+        self.step(hb.MIC_SCAN)
+        self.assertEqual(self.state_of(), "listening")
+        self.d.on_mic((GREY, reader, "-inf -inf 0 0 1"))
         self.step(hb.MIC_SCAN)
         self.assertEqual(self.state_of(), "muted")
+        self.d.on_mic((GREY, reader, "-50.0 -40.0 99 0 0"))
+        self.step(hb.MIC_SCAN)
+        self.assertEqual(self.state_of(), "listening")
+        self.d.on_mic((GREY, reader, "-inf -inf 0 0 1"))
+        with self.assertLogs(hb.log, "INFO"):  # off, then on again: a reader of its own
+            self.d.on_mqtt("batocera/test/mic (null)")
+            self.mic()
+        self.step(hb.MIC_SCAN)
+        self.assertEqual(self.state_of(), "listening")  # until its own line says otherwise
 
     def test_leaving_ends_the_readers(self):
         reader = self.listen()
@@ -1018,6 +1052,253 @@ class MicTest(MicCase):
         self.assertEqual(self.param.read_text(), "N\n")
         self.assertFalse(self.kept.exists())
         self.assertEqual(self.state_of(), "off")
+
+
+class YellTest(MicCase):
+    """A room loud for long is a yell: need of the last window seconds
+    above the threshold, published, the triangle drawn, then deaf."""
+
+    def setUp(self):
+        super().setUp()
+        self.listen()
+        self.d.spawn_overlay = Overlays()
+
+    def hear(self, db, pad=GREY, times=1):
+        """A second of the pad's reader at db dBFS RMS, times over."""
+        for _ in range(times):
+            self.clock.t += 1
+            self.d.on_mic((pad, self.d.readers[pad][0], f"{db:.1f} -3.0 99 0 0"))
+
+    def yells(self):
+        return [p for t, p in self.run.published() if t == "batocera/test/yell"]
+
+    def test_sustained_yelling_is_a_yell(self):
+        self.hear(-15, times=7)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15)
+        self.assertEqual([json.loads(p) for p in self.yells()], [
+            {"at": hb.iso(self.clock.t), "pad": GREY, "levels": [-15.0] * 8, "threshold": -25}])
+        self.assertNotIn("-r", self.run.calls[-1][0])
+        self.assertEqual(self.d.spawn_overlay.written, [b"warn 6\n"])
+
+    def test_need_of_window(self):                 # 8 of the last 12, not 8 in a row
+        for db, times in ((-15, 4), (-50, 4), (-15, 3)):
+            self.hear(db, times=times)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15)
+        self.assertEqual(json.loads(self.yells()[0])["levels"], [-15.0] * 4 + [-50.0] * 4 + [-15.0] * 4)
+
+    def test_deaf_after_a_yell(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)                # the yell, at t0
+            self.hear(-15, times=29)               # t0 + 1 … t0 + 29: deaf
+            self.assertEqual(len(self.yells()), 1)
+            self.hear(-15, times=7)                # t0 + 30 … t0 + 36: a new window fills
+            self.assertEqual(len(self.yells()), 1)
+            self.hear(-15)                         # its eighth second
+        self.assertEqual(len(self.yells()), 2)
+
+    def test_a_single_shout_is_not(self):
+        for _ in range(5):
+            self.hear(-15, times=3)
+            self.hear(-50, times=12)
+        self.assertEqual(self.yells(), [])
+
+    def test_at_the_threshold_is_not_above(self):
+        self.hear(-25.0, times=12)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-24.9, times=8)
+        self.assertEqual(len(self.yells()), 1)
+
+    def test_deaf_while_a_sentence_plays(self):
+        player = mock.Mock()
+        player.poll.return_value = None
+        self.d.saying = (player, io.BytesIO())
+        self.hear(-15, times=12)
+        self.assertEqual(self.yells(), [])
+        self.assertEqual(self.d.windows, {})       # every window empty
+        player.poll.return_value = 0
+        self.d.tick()
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+        self.assertEqual(len(self.yells()), 1)
+
+    def test_every_pad_has_its_window_and_a_yell_empties_all(self):
+        self.pad(3, OTHER)
+        with self.assertLogs(hb.log, "INFO"):
+            self.mic(pads=[GREY, OTHER])
+        for _ in range(7):
+            self.hear(-15, GREY)
+            self.hear(-15, OTHER)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, GREY)
+        self.assertEqual([json.loads(p)["pad"] for p in self.yells()], [GREY])
+        self.hear(-15, OTHER)
+        self.assertEqual(len(self.yells()), 1)
+
+    def test_levels_are_logged(self):
+        with self.assertLogs(hb.mic_log, "INFO") as logs:
+            self.hear(-53.3)
+        self.assertEqual(logs.output, [f"INFO:ha-batocera.mic:{GREY} -53.3 -3.0 99 0"])
+        self.d.deaf_until = self.clock.t + hb.MIC_DEAF
+        with self.assertLogs(hb.mic_log, "INFO") as logs:
+            self.hear(-53.3)
+        self.assertEqual(logs.output, [f"INFO:ha-batocera.mic:{GREY} -53.3 -3.0 99 0"])
+
+    def test_silence_is_null_in_the_levels(self):
+        self.hear(-math.inf, times=4)
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+        [payload] = self.yells()
+        self.assertNotIn("Infinity", payload)
+        self.assertEqual(json.loads(payload)["levels"], [None] * 4 + [-15.0] * 8)
+
+    def test_new_settings_restart_the_windows(self):
+        self.hear(-15, times=7)
+        self.mic(threshold=-30)
+        self.hear(-15)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=7)
+        self.assertEqual([json.loads(p)["threshold"] for p in self.yells()], [-30])
+
+    def test_a_busy_pad_starts_over(self):
+        self.hear(-15, times=7)
+        self.holder(900, self.node(2))
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        shutil.rmtree(self.proc / "900")
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        self.hear(-15)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=7)
+        self.assertEqual(len(self.yells()), 1)
+
+    def test_a_line_after_off_is_dropped(self):
+        self.hear(-15, times=7)
+        reader = self.d.readers[GREY][0]
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.on_mqtt("batocera/test/mic (null)")
+        self.assertEqual((self.d.windows, self.d.muted), ({}, {}))
+        # Queued before its reader was ended: no settings to hear it by.
+        with self.assertNoLogs(hb.log), self.assertNoLogs(hb.mic_log):
+            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 1"))
+        self.assertEqual((self.d.windows, self.d.muted), ({}, {}))
+
+    def test_a_line_after_busy_is_dropped(self):
+        self.hear(-15, times=7)
+        reader = self.d.readers[GREY][0]
+        self.holder(900, self.node(2))
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        self.assertEqual(self.state_of(), "busy")
+        with self.assertNoLogs(hb.log), self.assertNoLogs(hb.mic_log):
+            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 1"))
+        self.assertEqual((self.d.windows, self.d.muted), ({}, {}))
+
+    def test_what_is_no_level_is_dropped(self):
+        self.hear(-15, times=3)
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.on_mic((GREY, self.d.readers[GREY][0], "Traceback"))
+        self.assertEqual(len(logs.output), 1)
+        self.assertEqual(list(self.d.windows[GREY]), [-15.0] * 3)
+
+    def test_mic_level(self):
+        self.assertEqual(hb.mic_level("-53.3 -30.1 99 0 0"), hb.Level(-53.3, -30.1, 99, 0, False))
+        self.assertIs(hb.mic_level("-53.3 -30.1 99 0 1").muted, True)
+        silent = hb.mic_level("-inf -inf 0 0 ?")
+        self.assertEqual(silent.rms, -math.inf)
+        self.assertIsNone(silent.muted)
+        self.assertIsInstance(hb.mic_level(hb.mic.Meter().line()), hb.Level)
+        for line in ("", "a b c d e", "-53.3 -30.1 99 0", "-53.3 -30.1 99 0 2"):
+            self.assertIsNone(hb.mic_level(line), line)
+
+    def test_a_box_that_cannot_draw_still_tells(self):
+        overlays = self.d.spawn_overlay
+        overlays.fail = OSError("no overlay.py")
+        with self.assertLogs(hb.log, "INFO") as logs:
+            self.hear(-15, times=8)
+        self.assertEqual(len(self.yells()), 1)
+        self.assertEqual([line for line in logs.output if line.startswith("WARNING")],
+                         ["WARNING:ha-batocera:triangle: no overlay.py"])
+        overlays.fail = None
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=29 + 8)           # deaf, then the next yell
+        self.assertEqual(len(self.yells()), 2)
+        [(overlay, errors)] = overlays.started
+        errors.write(b"overlay: no compositor\n")
+        overlay.poll.return_value = 1
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.tick()
+        self.assertEqual(logs.output, ["WARNING:ha-batocera:triangle: rc 1 overlay: no compositor"])
+        overlay.stdin.close.assert_called_once()
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=29 + 8)
+        self.assertEqual(len(self.yells()), 3)
+        self.assertEqual(len(overlays.started), 2)
+
+    def test_an_overlay_that_reads_nothing_never_blocks_the_loop(self):
+        out, into = os.pipe()  # nobody reads it: a compositor that never answers
+        self.addCleanup(os.close, out)
+        stdin = os.fdopen(into, "wb", buffering=0)
+        self.addCleanup(stdin.close)
+        os.set_blocking(into, False)
+        while stdin.write(bytes(4096)):  # None once the pipe is full
+            pass
+        overlay = mock.Mock(stdin=stdin)
+        overlay.poll.return_value = None
+        self.d.spawn_overlay = lambda: (overlay, io.BytesIO())
+        with self.assertLogs(hb.log, "INFO") as logs:
+            self.hear(-15, times=8)
+        self.assertEqual(len(self.yells()), 1)
+        self.assertIn("WARNING:ha-batocera:triangle: the overlay reads no more", logs.output)
+
+    def test_the_overlay_is_overlay_py_on_the_compositor(self):
+        self.assertTrue(hb.OVERLAY.is_file())
+        out, into = os.pipe()
+        self.addCleanup(os.close, out)
+        with mock.patch.object(hb.subprocess, "Popen") as popen:
+            popen.return_value.stdin = os.fdopen(into, "wb", buffering=0)
+            overlay, errors = hb.Daemon.spawn_overlay(self.d)
+        self.addCleanup(overlay.stdin.close)
+        errors.close()
+        self.assertEqual(popen.call_args.args[0], [sys.executable, str(hb.OVERLAY)])
+        self.assertEqual(popen.call_args.kwargs, {
+            "stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL, "stderr": errors, "bufsize": 0,
+            "env": {"WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": "/var/run"}})
+        self.assertFalse(os.get_blocking(into))  # a write never waits for it
+
+    def test_a_real_overlay_without_a_compositor_tells_why(self):
+        del self.d.spawn_overlay  # the real one, on a socket that is not there: never the TV's
+        nowhere = {"WAYLAND_DISPLAY": str(self.tmp / "no-compositor"), "XDG_RUNTIME_DIR": str(self.tmp)}
+        with mock.patch.object(hb, "WAYLAND", nowhere), self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+        self.assertEqual(self.d.overlay[0].wait(timeout=20), 1)
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.tick()
+        self.assertRegex(logs.output[0],
+                         r"^WARNING:ha-batocera:triangle: rc 1 overlay: .*No such file or directory")
+        self.assertIsNone(self.d.overlay)
+
+    def test_leaving_ends_the_overlay(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+            self.d.mic_end()
+        [(overlay, _)] = self.d.spawn_overlay.started
+        overlay.stdin.close.assert_called_once()  # at EOF it leaves by itself
+        overlay.wait.assert_not_called()
+
+    def test_mic_log_handler(self):
+        handler = hb.mic_log_handler(self.tmp / "ha-batocera-mic.log")
+        self.addCleanup(handler.close)
+        self.assertEqual((handler.maxBytes, handler.backupCount), (5 * 1024 * 1024, 1))
+        self.assertTrue((self.tmp / "ha-batocera-mic.log").exists())
 
 
 class CatalogTest(TempDirTest):
@@ -2854,6 +3135,34 @@ class ServeTest(TempDirTest):
             self.until(lambda: logs.records)
         self.assertIn("bad hook line: 'garbage'", logs.output[0])
 
+    def test_reader_lines_reach_the_loop(self):
+        hidraw, proc, dev = self.tmp / "hidraw", self.tmp / "proc", self.tmp / "dev"
+        for tree in (hidraw, proc, dev):
+            tree.mkdir()
+        pad_tree(hidraw, 2, GREY)
+        param = self.tmp / "param"
+        param.write_text("N\n")
+        self.d.hidraw, self.d.proc, self.d.dev, self.d.mute_param = hidraw, proc, dev, param
+        readers = self.d.spawn_reader = Readers()
+        self.addCleanup(readers.close)
+        self.d.spawn_overlay = Overlays()  # never the real one, on the TV
+        sub = self.serve()
+
+        def state():
+            states = [json.loads(p) for t, p in self.run.published()
+                      if t == "batocera/test/mic_state"]
+            return states[-1]["pads"][0]["state"] if states else None
+
+        with self.assertLogs(hb.log, "INFO"):
+            sub.say("mic", json.dumps({**json.loads(MIC), "need": 1, "window": 1}))
+            self.until(lambda: readers.feeds)
+            [(reader, feed)] = list(readers.feeds.items())
+            os.write(feed, b"-15.0 -3.0 99 0 0\n")
+            self.until(lambda: any(t == "batocera/test/yell" for t, _ in self.run.published()))
+            readers.hang_up(reader)
+            self.until(lambda: state() == "failed")
+        self.assertEqual(self.d.spawn_overlay.written, [b"warn 6\n"])
+
 
 FAKE_PUB = """#!{python}
 import json, os, sys
@@ -2969,6 +3278,7 @@ class EndToEndTest(TempDirTest):
         ])
         self.assertFalse(self.fifo.exists())
         self.assertNotIn("screenshot", (self.tmp / "daemon.log").read_text())  # turned off
+        self.assertTrue((self.tmp / "ha-batocera-mic.log").exists())  # the levels, beside it
 
     def test_daemon_started_during_a_game(self):
         script = self.tmp / "emulatorlauncher"
