@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from stat import S_ISCHR, S_ISREG
+from stat import S_ISREG
 from typing import NamedTuple
 from urllib.parse import quote
 
@@ -992,54 +992,107 @@ def pads(hidraw=HIDRAW, dev=DEV):
     return found
 
 
-def char_device(path):
-    """The device number of the character device at path, links followed
-    (/proc/<pid>/fd/<n>: what that descriptor has open), None for any other
-    file. OSError when nothing is there."""
-    st = os.stat(path)
-    return st.st_rdev if S_ISCHR(st.st_mode) else None
+FDINFO_MOUNT = re.compile(rb"^mnt_id:\s*(\d+)$", re.M)
+FDINFO_INODE = re.compile(rb"^ino:\s*(\d+)$", re.M)
+
+
+def proc_bytes(path, size=None):
+    """What a file under /proc holds (its first size bytes, when given);
+    None when it is gone with its process or descriptor."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        if size:
+            return os.read(fd, size)
+        chunks = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def mount_devices(mountinfo):
+    """A process's mountinfo, as mount id -> the device number of the
+    mounted filesystem (field 3, major:minor), as stat's st_dev gives it."""
+    devices = {}
+    for line in mountinfo.splitlines():
+        fields = line.split(b" ", 3)
+        try:
+            major, minor = fields[2].split(b":")
+            devices[int(fields[0])] = os.makedev(int(major), int(minor))
+        except (IndexError, ValueError):
+            continue
+    return devices
 
 
 def hidraw_holders(nodes, proc=PROC):
     """Each of the nodes given (a pad's hidraw node) -> the pids that hold
-    it open, in one pass over every process's descriptors. A descriptor
-    holds a node when it has the same device open, by whatever path (a
-    chroot's /dev, a container's): its device number says so, not its name.
+    it open, in one pass over every process's descriptors.
 
-    A process gone meanwhile holds nothing. One whose descriptors cannot be
-    seen (EACCES) is unknown. The daemon runs as root, which sees every
-    process's, so as root such a process is taken for no holder, said at
-    debug; a daemon that is not root cannot see other users' processes, and
-    takes each of them for a holder of every node."""
-    wanted = {}  # device number -> node
+    A descriptor holds a node when it has the node's own inode open: its
+    fdinfo's ino is the node's inode number, its mnt_id a mount of the
+    node's filesystem (that mount's major:minor in the process's mountinfo
+    is the node's st_dev). All of it is the kernel's bookkeeping under
+    /proc: the file a descriptor has open is never touched, so a hung
+    network mount stalls no look. The box's /dev bound into a chroot or a
+    container is the same inode, by whatever path; a node made apart with
+    mknod is another. Where fdinfo has no ino (an older kernel), the
+    descriptor's link is compared with the node's path instead.
+
+    A process gone meanwhile, or a descriptor closed, holds nothing. One
+    whose descriptors cannot be seen (EACCES) is unknown. The daemon runs
+    as root, which sees every process's, so as root such a process is
+    taken for no holder, said at debug; a daemon that is not root cannot
+    see other users' processes, and takes each of them for a holder of
+    every node."""
+    wanted = {}  # (st_dev, st_ino) -> node
     for node in nodes:
         try:
-            device = char_device(node)
+            st = os.stat(node)  # the pad's own node, on the box's /dev
         except OSError:  # gone with its pad
             continue
-        if device is not None:
-            wanted[device] = node
+        wanted[(st.st_dev, st.st_ino)] = node
     holders = {}
     if not wanted:
         return holders
+    inodes = {ino for _, ino in wanted}
+    paths = {str(node): node for node in wanted.values()}
     unseen = []
-    for entry in proc.iterdir():
-        if not entry.name.isdigit():
+    for name in os.listdir(proc):
+        if not name.isdigit():
             continue
+        pid = int(name)
         try:
-            fds = os.listdir(entry / "fd")
+            fds = os.listdir(f"{proc}/{name}/fd")
         except PermissionError:
-            unseen.append(int(entry.name))
+            unseen.append(pid)
             continue
         except OSError:  # gone
             continue
+        mounts = None  # its mountinfo, read once a descriptor may be a node
         for fd in fds:
-            try:
-                device = char_device(entry / "fd" / fd)
-            except OSError:  # closed meanwhile
+            info = proc_bytes(f"{proc}/{name}/fdinfo/{fd}", 4096)  # its first lines are enough
+            if info is None:  # closed meanwhile
                 continue
-            if device in wanted:
-                holders.setdefault(wanted[device], set()).add(int(entry.name))
+            mount, inode = FDINFO_MOUNT.search(info), FDINFO_INODE.search(info)
+            if not (mount and inode):  # no ino from this kernel: the link's text
+                try:
+                    node = paths.get(os.readlink(f"{proc}/{name}/fd/{fd}"))
+                except OSError:
+                    continue
+            elif int(inode[1]) in inodes:
+                if mounts is None:
+                    mounts = mount_devices(proc_bytes(f"{proc}/{name}/mountinfo") or b"")
+                node = wanted.get((mounts.get(int(mount[1])), int(inode[1])))
+            else:
+                continue
+            if node is not None:
+                holders.setdefault(node, set()).add(pid)
     if unseen and os.geteuid() == 0:
         log.debug("the descriptors of %s cannot be seen: taken for no holder",
                   " ".join(map(str, unseen)))

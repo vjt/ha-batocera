@@ -13,13 +13,11 @@ import queue
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -642,7 +640,6 @@ class SayTest(unittest.TestCase):
 
 GREY, OTHER = "0c:27:56:26:bd:cb", "d4:2f:4b:a5:47:d6"
 BLUETOOTH = "0005:0000054C:00000CE6"  # a DualSense's HID_ID, as joker's uevent has it
-HIDRAW_MAJOR = 241  # hidraw's device major on joker; any would do
 MIC = '{"pads":["0c:27:56:26:bd:cb"],"threshold":-25,"need":8,"window":12}'  # «Shared protocol»
 OFF = b"".join(hb.mic.mic_report(seq, 0x02) for seq in range(3))  # the microphone off, three times
 
@@ -661,23 +658,31 @@ def pad_tree(hidraw, n, mac, battery=95, hid_id=BLUETOOTH):
         (supply / "capacity").write_text(f"{battery}\n")
 
 
-def holder_link(proc, pid, node, fd=3):
-    """<proc>/<pid>/fd/<fd>: a process holding node open."""
-    fds = proc / str(pid) / "fd"
-    fds.mkdir(parents=True, exist_ok=True)
-    (fds / str(fd)).symlink_to(node)
+def fd_entry(proc, pid, fd, link, device, inode):
+    """<proc>/<pid>/fd/<fd> as the kernel shows a descriptor: a link to link,
+    its fdinfo (mnt_id, and ino unless inode is None) and, in the pid's
+    mountinfo, a mount of the filesystem whose st_dev is device."""
+    base = proc / str(pid)
+    (base / "fd").mkdir(parents=True, exist_ok=True)
+    (base / "fdinfo").mkdir(exist_ok=True)
+    (base / "fd" / str(fd)).symlink_to(link)
+    mountinfo = base / "mountinfo"
+    lines = mountinfo.read_text().splitlines() if mountinfo.exists() else []
+    mounts = {line.split()[2]: line.split()[0] for line in lines}  # major:minor -> mount id
+    number = f"{os.major(device)}:{os.minor(device)}"
+    if number not in mounts:
+        mounts[number] = str(20 + len(lines))
+        lines.append(f"{mounts[number]} 1 {number} / /mnt/{len(lines)} rw,relatime shared:1 - tmpfs tmpfs rw")
+        mountinfo.write_text("\n".join(lines) + "\n")
+    (base / "fdinfo" / str(fd)).write_text(f"pos:\t0\nflags:\t0100002\nmnt_id:\t{mounts[number]}\n"
+                                           + ("" if inode is None else f"ino:\t{inode}\n"))
 
 
-class CharDeviceTest(TempDirTest):
-    def test_char_device(self):
-        device = types.SimpleNamespace(st_mode=stat.S_IFCHR | 0o600, st_rdev=os.makedev(HIDRAW_MAJOR, 2))
-        with mock.patch.object(hb.os, "stat", return_value=device) as stat_:
-            self.assertEqual(hb.char_device("/proc/1/fd/3"), os.makedev(HIDRAW_MAJOR, 2))
-        stat_.assert_called_once_with("/proc/1/fd/3")  # links followed: what the descriptor has open
-        (self.tmp / "plain").touch()
-        self.assertIsNone(hb.char_device(self.tmp / "plain"))
-        with self.assertRaises(FileNotFoundError):
-            hb.char_device(self.tmp / "nothing")
+def holder_link(proc, pid, node, fd=3, via=None):
+    """<proc>/<pid>/fd/<fd>: a process holding node open, by its path or
+    by via (the same node seen through a chroot's /dev)."""
+    st = os.stat(node)
+    fd_entry(proc, pid, fd, via or node, st.st_dev, st.st_ino)
 
 
 class Readers:
@@ -739,18 +744,14 @@ class Overlays:
 class MicCase(TempDirTest):
     """A daemon over fake pads (hidraw, and their nodes under dev),
     processes (proc) and the mute button's parameter, its readers faked. A
-    node is a plain file, its device number in self.devices (hb.char_device
-    faked). No tests of its own: those that need it derive from it."""
+    node is a plain file. No tests of its own: those that need it derive
+    from it."""
 
     def setUp(self):
         super().setUp()
         self.hidraw, self.dev, self.proc = self.tmp / "hidraw", self.tmp / "dev", self.tmp / "proc"
         for tree in (self.hidraw, self.dev, self.proc):
             tree.mkdir()
-        self.devices = {}  # a node's real path -> its device number
-        devices = mock.patch.object(hb, "char_device", self.char_device)
-        devices.start()
-        self.addCleanup(devices.stop)
         self.param, self.kept = self.tmp / "param", self.tmp / "mute"
         self.param.write_text("N\n")
         self.run = Recorder()
@@ -768,22 +769,10 @@ class MicCase(TempDirTest):
 
     def pad(self, n, mac, battery=95, hid_id=BLUETOOTH):
         pad_tree(self.hidraw, n, mac, battery, hid_id)
-        self.device_node(self.node(n), n)
+        Path(self.node(n)).touch()
 
-    def device_node(self, path, n):
-        """A node at path for hidraw n's device."""
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
-        self.devices[path.resolve()] = os.makedev(HIDRAW_MAJOR, n)
-
-    def char_device(self, path):
-        """hb.char_device over the fake trees: the device number of the
-        node a path leads to, None for another file, OSError for nothing."""
-        return self.devices.get(Path(path).resolve(strict=True))
-
-    def holder(self, pid, node, fd=3):
-        holder_link(self.proc, pid, node, fd)
+    def holder(self, pid, node, fd=3, via=None):
+        holder_link(self.proc, pid, node, fd, via)
 
     def mic(self, **over):
         self.d.on_mqtt("batocera/test/mic " + json.dumps({**json.loads(MIC), **over}))
@@ -851,7 +840,6 @@ class MicTest(MicCase):
         self.holder(101, self.node(2))
         self.holder(102, self.dev / "null", fd=0)
         self.holder(102, self.node(3), fd=4)
-        self.holder(102, self.dev / "closed", fd=5)  # nothing there: closed meanwhile
         self.holder("self", self.node(2))
         (self.proc / "103").mkdir()  # no fd: gone meanwhile
         nodes = [self.node(2), self.node(3)]
@@ -861,13 +849,48 @@ class MicTest(MicCase):
 
     def test_a_pad_held_through_another_path_is_busy(self):
         self.pad(2, GREY)
-        # An emulator in a chroot, the box's /dev in it: the same device, by
-        # another path and under any name.
-        self.device_node(self.tmp / "chroot" / "dev" / "pad", 2)
-        self.holder(900, self.tmp / "chroot" / "dev" / "pad")
+        # An emulator in a chroot, the box's /dev bound in it: the same
+        # inode, by another path.
+        self.holder(900, self.node(2), via=self.tmp / "chroot" / "dev" / "hidraw2")
         self.mic()
         self.assertEqual(self.readers.nodes, [])
         self.assertEqual(self.state_of(), "busy")
+
+    def test_the_same_inode_number_on_another_filesystem_holds_nothing(self):
+        self.pad(2, GREY)
+        node = os.stat(self.node(2))
+        other = os.makedev(os.major(node.st_dev), os.minor(node.st_dev) + 1)
+        fd_entry(self.proc, 900, 3, self.node(2), other, node.st_ino)  # even by the node's name
+        self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {})
+
+    def test_a_kernel_without_ino_in_fdinfo_compares_the_links(self):
+        self.pad(2, GREY)
+        node = os.stat(self.node(2))
+        fd_entry(self.proc, 900, 3, self.node(2), node.st_dev, None)
+        fd_entry(self.proc, 901, 3, self.tmp / "chroot" / "dev" / "hidraw2", node.st_dev, None)
+        self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {self.node(2): {900}})
+
+    def test_what_goes_away_meanwhile_holds_nothing(self):
+        self.pad(2, GREY)
+        self.holder(900, self.node(2))
+        (self.proc / "900" / "fdinfo" / "3").unlink()  # the descriptor closed after the listing
+        self.holder(901, self.node(2))
+        (self.proc / "901" / "mountinfo").unlink()  # the process gone after its descriptors were read
+        self.holder(902, self.node(2))
+        self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {self.node(2): {902}})
+
+    def test_no_descriptor_is_followed_to_its_file(self):
+        self.pad(2, GREY)
+        (self.dev / "null").touch()
+        self.holder(900, self.node(2))
+        self.holder(900, self.dev / "null", fd=4)
+        stat = os.stat
+
+        def own_nodes_only(path, *args, **kwargs):  # what a descriptor has open may be on a hung mount
+            self.assertNotIn(str(self.proc), str(path))
+            return stat(path, *args, **kwargs)
+        with mock.patch.object(hb.os, "stat", own_nodes_only):
+            self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {self.node(2): {900}})
 
     def unseen(self, pid):
         """os.listdir, but the descriptors of pid cannot be seen (EACCES)."""

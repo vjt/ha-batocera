@@ -113,13 +113,18 @@ flowchart LR
   daemon looks at every process's descriptors on each look and, while one
   holds the node (an emulator, another reader of the box), the pad is `busy`
   and has no reader. The pad is read again when the holder lets go. A
-  descriptor holds the node when it has the same device open, told by the
-  device number, not the path: a node reached through a chroot's or a
-  container's `/dev` counts too. The daemon runs as root, which sees every
-  process's descriptors; a process whose descriptors it still cannot see (a
-  security module's rule) is taken for no holder, said in the log at debug
-  level. A daemon that is not root would take every process it cannot see
-  for a holder: every pad `busy`.
+  descriptor holds the node when it has the node's own inode open, told
+  from the kernel's own records in `/proc` (the descriptor's `fdinfo`, the
+  process's `mountinfo`) and never by touching the file a descriptor has
+  open, so a hung network mount cannot stall the look. The box's `/dev`
+  bound into a chroot or a container counts, by whatever path; a node made
+  apart with `mknod` (as Docker's `--device` does) is another inode and
+  does not. On a kernel whose `fdinfo` has no inode number, the
+  descriptor's path is compared instead. The daemon runs as root, which
+  sees every process's descriptors; a process whose descriptors it still
+  cannot see (a security module's rule) is taken for no holder, said in the
+  log at debug level. A daemon that is not root would take every process it
+  cannot see for a holder: every pad `busy`.
 - Yells are told by a window: Home Assistant sends, with the pads, a
   `threshold` (dBFS), a `window` (seconds, at most 60) and `need`. A pad's
   window is its last `window` readings of one second; when `need` of them
