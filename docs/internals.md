@@ -305,7 +305,7 @@ All under `batocera/<device>/` (the prefix is set by `topic_prefix` and
 | `say` | no | Home Assistant | JSON `{"audio": "<base64 of an MP3>"}`, at most 512 KB of audio: played once on the box's audio output |
 | `resp/<id>` | no | box | JSON: the answer to request `<id>` |
 | `mic` | yes | Home Assistant | empty: off; else JSON `{"pads": ["0c:27:56:26:bd:cb"], "threshold": -25, "need": 8, "window": 12}`: the pads' Bluetooth addresses (lower case), the level in dBFS (-100 to 0), seconds of the window (1 to 60) and how many of them above the level make a yell (1 to `window`); anything else is dropped with a warning and counts as off |
-| `mic_state` | yes | box | JSON: `driver` (`ok` / `stock`), `opus` (whether `libopus` loads), `pads`: a list of `id`, `name`, `battery` (percent, or `null`), `state` |
+| `mic_state` | yes | box | JSON: `driver` (`ok` / `stock`), `opus` (whether `libopus` loads), `pads`: a list of `id`, `name`, `battery` (percent, or `null`), `state`; daemons before 0.15.0 do not publish it |
 | `yell` | no | box | JSON: `at` (ISO 8601 UTC), `pad`, `levels` (the window's readings in dBFS, `null` for silence), `threshold` |
 
 Home Assistant mirrors `mic` as it does `lock`: it publishes it, retained,
