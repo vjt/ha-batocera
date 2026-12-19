@@ -9,6 +9,7 @@ from homeassistant.core import Context
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import async_capture_events
 
 from conftest import TOPIC, suggested
@@ -476,3 +477,30 @@ async def test_what_is_no_yell_is_dropped(hass, mqtt_mock, setup):
         fire(hass, "yell", json.dumps(ok))
         await hass.async_block_till_done()
     assert count(hass) == 2
+
+
+def driver_issue(hass, entry):
+    return ir.async_get(hass).async_get_issue("batocera", f"mic_driver_{entry.entry_id}")
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_a_stock_driver_is_a_repair_while_the_toggle_is_on(hass, mqtt_mock, setup):
+    await said(hass, driver="stock", grey="off")
+    await pick(hass, setup, GREY)
+    assert driver_issue(hass, setup) is None
+    await call(hass, "switch", "turn_on", SWITCH)  # a stock driver does not refuse it
+    found = driver_issue(hass, setup)
+    assert found.translation_key == "mic_driver"
+    assert found.severity == ir.IssueSeverity.ERROR
+    assert not found.is_fixable
+    assert found.translation_placeholders == {"name": "Arcade"}
+    await said(hass, driver="ok", grey="off")
+    assert driver_issue(hass, setup) is None
+    await said(hass, driver="stock", grey="off")
+    assert driver_issue(hass, setup) is not None
+    await call(hass, "switch", "turn_off", SWITCH)
+    assert driver_issue(hass, setup) is None
+    await call(hass, "switch", "turn_on", SWITCH)
+    assert driver_issue(hass, setup) is not None
+    await hass.config_entries.async_remove(setup.entry_id)
+    assert driver_issue(hass, setup) is None
