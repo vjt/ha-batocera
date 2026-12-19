@@ -1040,13 +1040,16 @@ def hidraw_holders(nodes, proc=PROC):
     it has the node's own inode open: its fdinfo's ino is the node's inode
     number, its mnt_id a mount of the node's filesystem (that mount's
     major:minor in the process's mountinfo is the node's st_dev). All of it
-    is the kernel's bookkeeping under /proc: the file a descriptor has open
-    is never touched, so a hung network mount stalls no look. The inode
-    finds the box's /dev bound into a chroot, by whatever path; the path
-    finds a node a container made apart with mknod under the same name (as
-    Docker's --device does), and where fdinfo has no ino (an older kernel).
-    The path may count a node of the same name that is another device:
-    the pad is then busy for nothing, the safe side.
+    is the kernel's bookkeeping under /proc, with no stat of the file a
+    descriptor has open. Reading fdinfo runs that file's show_fdinfo, where
+    it has one (amdgpu's takes a mutex, epoll's its ep->mtx): NFS has none,
+    so a hung NFS mount cannot stall the scan, but a GPU hang can hold the
+    read until the GPU recovers. The inode finds the box's /dev bound into
+    a chroot, by whatever path; the path finds a node a container made
+    apart with mknod under the same name (as Docker's --device does), and
+    serves where fdinfo has no ino (an older kernel). The path may count a
+    node of the same name that is another device: the pad is then busy for
+    nothing, the safe side.
 
     A process gone meanwhile, or a descriptor closed, holds nothing. One
     whose descriptors cannot be seen (EACCES) is unknown. The daemon runs

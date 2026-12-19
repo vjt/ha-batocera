@@ -115,23 +115,25 @@ flowchart LR
   and has no reader. The pad is read again when the holder lets go. A
   descriptor holds the node when its path is the node's, or when it has
   the node's own inode open, told from the kernel's own records in `/proc`
-  (the descriptor's link and `fdinfo`, the process's `mountinfo`): the
-  file a descriptor has open is never touched, so a hung network mount
-  cannot stall the look. The inode finds the box's `/dev` bound into a
-  chroot, by whatever path; the path finds a node a container made apart
-  with `mknod` under the same name (as Docker's `--device` does), and
-  serves a kernel whose `fdinfo` has no inode number. A node of the same
-  name that is another device makes the pad `busy` for nothing, the safe
-  side. The daemon runs as root, which
-  sees every process's descriptors; a process whose descriptors it still
-  cannot see (a security module's rule) is taken for no holder, said in the
-  log at debug level. A daemon that is not root would take every process it
+  (the descriptor's link and `fdinfo`, the process's `mountinfo`), with no
+  `stat` of the file it has open. Reading `fdinfo` runs that file's
+  `show_fdinfo`, where it has one (amdgpu's takes a mutex, epoll's its
+  `ep->mtx`): NFS has none, so a hung NFS mount cannot stall the look, but
+  a GPU hang can hold the read until the GPU recovers. The inode finds the
+  box's `/dev` bound into a chroot, by whatever path; the path finds a node
+  a container made apart with `mknod` under the same name (as Docker's
+  `--device` does), and serves a kernel whose `fdinfo` has no inode
+  number. A node of the same name that is another device makes the pad
+  `busy` for nothing, the safe side. The daemon runs as root, which sees
+  every process's descriptors; a process whose descriptors it still cannot
+  see (a security module's rule) is taken for no holder, said in the log
+  at debug level. A daemon that is not root would take every process it
   cannot see for a holder: every pad `busy`.
 - Yells are told by a window: Home Assistant sends, with the pads, a
   `threshold` (dBFS), a `window` (seconds, at most 60) and `need`. A pad's
   window is its last `window` readings of one second; when `need` of them
-  are above the threshold it is a yell. The daemon then publishes `yell`
-  (not retained), draws the warning triangle for 6 seconds, empties every
+  are above the threshold it is a yell. The daemon then draws the warning
+  triangle for 6 seconds, publishes `yell` (not retained), empties every
   window and hears nothing for 30 seconds. Nothing is heard either while a
   sentence plays on `say`, so the box does not answer its own voice. A new
   `mic` empties the windows.
