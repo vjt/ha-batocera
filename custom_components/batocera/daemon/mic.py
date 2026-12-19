@@ -39,6 +39,17 @@ def mic_report(seq, flags):
     return bytes(r) + crc(OUT_SEED, bytes(r))
 
 
+def turn_off(fd, seq):
+    """The microphone off: report 0x32 with flags 0x02, three times 50 ms apart, sequence from seq. A write that fails
+    (the pad gone) is skipped."""
+    for i in range(3):
+        try:
+            os.write(fd, mic_report(seq + i, 0x02))
+        except OSError:
+            pass
+        time.sleep(0.05)
+
+
 def parse(report):
     """("state", muted), ("audio", counter, packet), or None: another length, id or type, or a bad CRC."""
     if len(report) != 78 or report[0] != 0x31 or report[74:78] != crc(IN_SEED, report[:74]):
@@ -140,12 +151,7 @@ def listen(fd, decode, out=1, now=time.monotonic, stopped=lambda: False):
                 if samples:
                     meter.audio(got[1], samples)
     finally:
-        for i in range(3):
-            try:
-                os.write(fd, mic_report(seq + 1 + i, 0x02))
-            except OSError:
-                pass
-            time.sleep(0.05)
+        turn_off(fd, seq + 1)
 
 
 def main(argv):
