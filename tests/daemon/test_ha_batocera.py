@@ -13,11 +13,13 @@ import queue
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -632,6 +634,7 @@ class SayTest(unittest.TestCase):
 
 GREY, OTHER = "0c:27:56:26:bd:cb", "d4:2f:4b:a5:47:d6"
 BLUETOOTH = "0005:0000054C:00000CE6"  # a DualSense's HID_ID, as joker's uevent has it
+HIDRAW_MAJOR = 241  # hidraw's device major on joker; any would do
 MIC = '{"pads":["0c:27:56:26:bd:cb"],"threshold":-25,"need":8,"window":12}'  # «Shared protocol»
 OFF = b"".join(hb.mic.mic_report(seq, 0x02) for seq in range(3))  # the microphone off, three times
 
@@ -655,6 +658,18 @@ def holder_link(proc, pid, node, fd=3):
     fds = proc / str(pid) / "fd"
     fds.mkdir(parents=True, exist_ok=True)
     (fds / str(fd)).symlink_to(node)
+
+
+class CharDeviceTest(TempDirTest):
+    def test_char_device(self):
+        device = types.SimpleNamespace(st_mode=stat.S_IFCHR | 0o600, st_rdev=os.makedev(HIDRAW_MAJOR, 2))
+        with mock.patch.object(hb.os, "stat", return_value=device) as stat_:
+            self.assertEqual(hb.char_device("/proc/1/fd/3"), os.makedev(HIDRAW_MAJOR, 2))
+        stat_.assert_called_once_with("/proc/1/fd/3")  # links followed: what the descriptor has open
+        (self.tmp / "plain").touch()
+        self.assertIsNone(hb.char_device(self.tmp / "plain"))
+        with self.assertRaises(FileNotFoundError):
+            hb.char_device(self.tmp / "nothing")
 
 
 class Readers:
@@ -715,14 +730,19 @@ class Overlays:
 
 class MicCase(TempDirTest):
     """A daemon over fake pads (hidraw, and their nodes under dev),
-    processes (proc) and the mute button's parameter, its readers faked. No
-    tests of its own: those that need it derive from it."""
+    processes (proc) and the mute button's parameter, its readers faked. A
+    node is a plain file, its device number in self.devices (hb.char_device
+    faked). No tests of its own: those that need it derive from it."""
 
     def setUp(self):
         super().setUp()
         self.hidraw, self.dev, self.proc = self.tmp / "hidraw", self.tmp / "dev", self.tmp / "proc"
         for tree in (self.hidraw, self.dev, self.proc):
             tree.mkdir()
+        self.devices = {}  # a node's real path -> its device number
+        devices = mock.patch.object(hb, "char_device", self.char_device)
+        devices.start()
+        self.addCleanup(devices.stop)
         self.param, self.kept = self.tmp / "param", self.tmp / "mute"
         self.param.write_text("N\n")
         self.run = Recorder()
@@ -740,6 +760,19 @@ class MicCase(TempDirTest):
 
     def pad(self, n, mac, battery=95, hid_id=BLUETOOTH):
         pad_tree(self.hidraw, n, mac, battery, hid_id)
+        self.device_node(self.node(n), n)
+
+    def device_node(self, path, n):
+        """A node at path for hidraw n's device."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        self.devices[path.resolve()] = os.makedev(HIDRAW_MAJOR, n)
+
+    def char_device(self, path):
+        """hb.char_device over the fake trees: the device number of the
+        node a path leads to, None for another file, OSError for nothing."""
+        return self.devices.get(Path(path).resolve(strict=True))
 
     def holder(self, pid, node, fd=3):
         holder_link(self.proc, pid, node, fd)
@@ -804,11 +837,55 @@ class MicTest(MicCase):
         self.assertEqual(self.d.timers["mic"][0], self.clock.t + hb.PADS_EVERY)
 
     def test_hidraw_holders(self):
-        self.holder(101, "/dev/hidraw2")
-        self.holder(102, "/dev/null", fd=0)
-        self.holder("self", "/dev/hidraw2")
-        (self.proc / "103").mkdir()
-        self.assertEqual(hb.hidraw_holders(self.proc), {"/dev/hidraw2": {101}})
+        self.pad(2, GREY)
+        self.pad(3, OTHER)
+        (self.dev / "null").touch()
+        self.holder(101, self.node(2))
+        self.holder(102, self.dev / "null", fd=0)
+        self.holder(102, self.node(3), fd=4)
+        self.holder(102, self.dev / "closed", fd=5)  # nothing there: closed meanwhile
+        self.holder("self", self.node(2))
+        (self.proc / "103").mkdir()  # no fd: gone meanwhile
+        nodes = [self.node(2), self.node(3)]
+        self.assertEqual(hb.hidraw_holders(nodes, self.proc), {self.node(2): {101}, self.node(3): {102}})
+        self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {self.node(2): {101}})
+        self.assertEqual(hb.hidraw_holders([self.dev / "hidraw9"], self.proc), {})  # its pad gone
+
+    def test_a_pad_held_through_another_path_is_busy(self):
+        self.pad(2, GREY)
+        # An emulator in a chroot, the box's /dev in it: the same device, by
+        # another path and under any name.
+        self.device_node(self.tmp / "chroot" / "dev" / "pad", 2)
+        self.holder(900, self.tmp / "chroot" / "dev" / "pad")
+        self.mic()
+        self.assertEqual(self.readers.nodes, [])
+        self.assertEqual(self.state_of(), "busy")
+
+    def unseen(self, pid):
+        """os.listdir, but the descriptors of pid cannot be seen (EACCES)."""
+        listdir = os.listdir
+
+        def unseen(path):
+            if Path(path) == self.proc / str(pid) / "fd":
+                raise PermissionError(13, "Permission denied", str(path))
+            return listdir(path)
+        return mock.patch.object(hb.os, "listdir", unseen)
+
+    def test_holders_that_cannot_be_seen(self):
+        self.pad(2, GREY)
+        self.pad(3, OTHER)
+        self.holder(101, self.node(2))
+        self.holder(102, self.node(2))
+        nodes = [self.node(2), self.node(3)]
+        with self.unseen(102):
+            with mock.patch.object(hb.os, "geteuid", return_value=0), \
+                    self.assertLogs(hb.log, "DEBUG") as logs:  # root sees all but what an LSM hides
+                self.assertEqual(hb.hidraw_holders(nodes, self.proc), {self.node(2): {101}})
+            self.assertEqual(logs.output, [
+                "DEBUG:ha-batocera:the descriptors of 102 cannot be seen: taken for no holder"])
+            with mock.patch.object(hb.os, "geteuid", return_value=1000):  # not root: unknown is held
+                self.assertEqual(hb.hidraw_holders(nodes, self.proc),
+                                 {self.node(2): {101, 102}, self.node(3): {102}})
 
     def test_mic_driver(self):
         self.assertEqual(hb.mic_driver(self.param), "ok")

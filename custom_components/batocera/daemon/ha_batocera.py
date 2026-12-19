@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISCHR, S_ISREG
 from typing import NamedTuple
 from urllib.parse import quote
 
@@ -993,24 +993,60 @@ def pads(hidraw=HIDRAW, dev=DEV):
     return found
 
 
-def hidraw_holders(proc=PROC, dev=DEV):
-    """hidraw node (under dev) -> the pids that hold it open, in one pass
-    over every process's descriptors."""
+def char_device(path):
+    """The device number of the character device at path, links followed
+    (/proc/<pid>/fd/<n>: what that descriptor has open), None for any other
+    file. OSError when nothing is there."""
+    st = os.stat(path)
+    return st.st_rdev if S_ISCHR(st.st_mode) else None
+
+
+def hidraw_holders(nodes, proc=PROC):
+    """Each of the nodes given (a pad's hidraw node) -> the pids that hold
+    it open, in one pass over every process's descriptors. A descriptor
+    holds a node when it has the same device open, by whatever path (a
+    chroot's /dev, a container's): its device number says so, not its name.
+
+    A process gone meanwhile holds nothing. One whose descriptors cannot be
+    seen (EACCES) is unknown. The daemon runs as root, which sees every
+    process's, so as root such a process is taken for no holder, said at
+    debug; a daemon that is not root cannot see other users' processes, and
+    takes each of them for a holder of every node."""
+    wanted = {}  # device number -> node
+    for node in nodes:
+        try:
+            device = char_device(node)
+        except OSError:  # gone with its pad
+            continue
+        if device is not None:
+            wanted[device] = node
     holders = {}
+    if not wanted:
+        return holders
+    unseen = []
     for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
         try:
-            fds = list((entry / "fd").iterdir())
-        except OSError:  # gone, or not ours to see
+            fds = os.listdir(entry / "fd")
+        except PermissionError:
+            unseen.append(int(entry.name))
+            continue
+        except OSError:  # gone
             continue
         for fd in fds:
             try:
-                node = os.readlink(fd)
-            except OSError:
+                device = char_device(entry / "fd" / fd)
+            except OSError:  # closed meanwhile
                 continue
-            if node.startswith(f"{dev}/hidraw"):
-                holders.setdefault(node, set()).add(int(entry.name))
+            if device in wanted:
+                holders.setdefault(wanted[device], set()).add(int(entry.name))
+    if unseen and os.geteuid() == 0:
+        log.debug("the descriptors of %s cannot be seen: taken for no holder",
+                  " ".join(map(str, unseen)))
+    elif unseen:
+        for node in wanted.values():
+            holders.setdefault(node, set()).update(unseen)
     return holders
 
 
@@ -1368,8 +1404,8 @@ class Daemon:
                         "none listens", self.mute_param)
             self.driver_warned = True
         found = pads(self.hidraw, self.dev)
-        holders = (hidraw_holders(self.proc, self.dev) if driver == "ok" and named & found.keys()
-                   else {})
+        held = [found[pad].node for pad in named & found.keys()]
+        holders = hidraw_holders(held, self.proc) if driver == "ok" and held else {}
         report = []
         # The readers' pads too: a pad gone from sysfs before its reader
         # said so is absent, and its reader ended, whatever mic says.

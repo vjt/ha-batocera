@@ -105,7 +105,14 @@ flowchart LR
 - A pad is read only when no other process holds its hidraw node: the
   daemon looks at every process's descriptors on each look and, while one
   holds the node (an emulator, another reader of the box), the pad is `busy`
-  and has no reader. The pad is read again when the holder lets go.
+  and has no reader. The pad is read again when the holder lets go. A
+  descriptor holds the node when it has the same device open, told by the
+  device number, not the path: a node reached through a chroot's or a
+  container's `/dev` counts too. The daemon runs as root, which sees every
+  process's descriptors; a process whose descriptors it still cannot see (a
+  security module's rule) is taken for no holder, said in the log at debug
+  level. A daemon that is not root would take every process it cannot see
+  for a holder: every pad `busy`.
 - Yells are told by a window: Home Assistant sends, with the pads, a
   `threshold` (dBFS), a `window` (seconds, at most 60) and `need`. A pad's
   window is its last `window` readings of one second; when `need` of them
