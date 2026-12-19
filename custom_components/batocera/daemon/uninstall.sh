@@ -1,7 +1,7 @@
 #!/bin/bash
 # Remove ha-batocera from a Batocera box, including the retained MQTT
-# messages it published (and the lock Home Assistant retained for it), and
-# Home Assistant's SSH key.
+# messages it published (and the lock and mic Home Assistant retained for
+# it), and Home Assistant's SSH key.
 set -u
 
 HOME_DIR=/userdata/system/ha-batocera
@@ -21,4 +21,4 @@ rm -f /userdata/system/services/ha_batocera /userdata/system/scripts/ha_batocera
 # The SSH key Home Assistant installed, if it did.
 sed -i '/ ha-batocera$/d' /userdata/system/.ssh/authorized_keys 2>/dev/null
 rm -rf "$HOME_DIR"
-echo "ha-batocera removed. Its log is still in /userdata/system/logs/ha-batocera.log"
+echo "ha-batocera removed. Its logs stay in /userdata/system/logs: ha-batocera.log, and ha-batocera-mic.log if a pad listened"

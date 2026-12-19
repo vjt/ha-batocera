@@ -18,6 +18,10 @@ done
 
 mkdir -p "$HOME_DIR" "$(dirname "$SERVICE")" "$(dirname "$HOOK")"
 chmod 700 "$HOME_DIR"
+# mic.py and overlay.py first: ha_batocera.py imports mic at its start, and
+# an install cut short must not leave it without.
+install -m 755 "$SRC/mic.py" "$HOME_DIR/mic.py"
+install -m 755 "$SRC/overlay.py" "$HOME_DIR/overlay.py"
 install -m 755 "$SRC/ha_batocera.py" "$HOME_DIR/ha_batocera.py"
 install -m 755 "$SRC/service" "$SERVICE"
 install -m 755 "$SRC/hook" "$HOOK"

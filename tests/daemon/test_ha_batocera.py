@@ -5,7 +5,9 @@
 
 import base64
 import gzip
+import io
 import json
+import math
 import os
 import queue
 import re
@@ -242,6 +244,23 @@ class VersionTest(unittest.TestCase):
         self.assertIn(f"/ha-batocera/{tag}/get.sh", (repo / "README.md").read_text())
 
 
+class InstallTest(unittest.TestCase):
+    def test_what_the_daemon_imports_is_installed_before_it(self):
+        script = (DAEMON / "install.sh").read_text()
+        at = {name: script.index(f'install -m 755 "$SRC/{name}"') for name in ("mic.py", "overlay.py",
+                                                                               "ha_batocera.py")}
+        self.assertLess(max(at["mic.py"], at["overlay.py"]), at["ha_batocera.py"])
+
+
+class StartTimeTest(TempDirTest):
+    def test_a_command_name_of_any_bytes(self):
+        (self.tmp / "77").mkdir()  # a process named "a) b" and two bytes that are not UTF-8
+        (self.tmp / "77" / "stat").write_bytes(
+            b"77 (a) b\xff\xfe) S 1 77 77 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 12345 1000 50\n")
+        self.assertEqual(hb.starttime(77, self.tmp), "12345")
+        self.assertIsNone(hb.starttime(78, self.tmp))  # gone
+
+
 class GameIdTest(unittest.TestCase):
     def test_md5_of_the_path(self):
         # The same id names the game in the catalog and while it runs.
@@ -259,6 +278,11 @@ class ConfTest(TempDirTest):
 
     def test_missing_conf(self):
         self.assertEqual(hb.read_conf(self.tmp / "nope"), {})
+
+    def test_conf_that_is_not_utf_8(self):
+        path = self.tmp / "conf"
+        path.write_bytes(b"HID_NAME=Pad \xff\xfe\nHID_UNIQ=x\n")
+        self.assertEqual(hb.read_conf(path), {"HID_NAME": "Pad ��", "HID_UNIQ": "x"})
 
     def test_on_or_off(self):
         self.assertTrue(hb.conf_on({"wake_on_lan": "on"}, "wake_on_lan"))
@@ -621,6 +645,914 @@ class SayTest(unittest.TestCase):
                 self.d.tick()
         self.assertRegex(logs.output[0], "^WARNING:ha-batocera:say: ffmpeg: rc [0-9]+ ")
         self.assertIn("Invalid data", logs.output[0])
+
+
+GREY, OTHER = "0c:27:56:26:bd:cb", "d4:2f:4b:a5:47:d6"
+BLUETOOTH = "0005:0000054C:00000CE6"  # a DualSense's HID_ID, as joker's uevent has it
+MIC = '{"pads":["0c:27:56:26:bd:cb"],"threshold":-25,"need":8,"window":12}'  # «Shared protocol»
+OFF = b"".join(hb.mic.mic_report(seq, 0x02) for seq in range(3))  # the microphone off, three times
+
+
+def pad_tree(hidraw, n, mac, battery=95, hid_id=BLUETOOTH):
+    """hidraw<n> under hidraw as the kernel shows a pad: its uevent as
+    joker's, and its battery unless None."""
+    device = hidraw / f"hidraw{n}" / "device"
+    device.mkdir(parents=True)
+    (device / "uevent").write_text(
+        f"DRIVER=playstation\nHID_ID={hid_id}\nHID_NAME=DualSense Wireless Controller\n"
+        f"HID_PHYS=18:69:45:f3:48:28\nHID_UNIQ={mac}\nMODALIAS=hid:b0005g0000v0000054Cp00000CE6\n")
+    if battery is not None:
+        supply = device / "power_supply" / f"ps-controller-battery-{mac}"
+        supply.mkdir(parents=True)
+        (supply / "capacity").write_text(f"{battery}\n")
+
+
+def fd_entry(proc, pid, fd, link, device, inode):
+    """<proc>/<pid>/fd/<fd> as the kernel shows a descriptor: a link to link,
+    its fdinfo (mnt_id, and ino unless inode is None) and, in the pid's
+    mountinfo, a mount of the filesystem whose st_dev is device."""
+    base = proc / str(pid)
+    (base / "fd").mkdir(parents=True, exist_ok=True)
+    (base / "fdinfo").mkdir(exist_ok=True)
+    (base / "fd" / str(fd)).symlink_to(link)
+    mountinfo = base / "mountinfo"
+    lines = mountinfo.read_text().splitlines() if mountinfo.exists() else []
+    mounts = {line.split()[2]: line.split()[0] for line in lines}  # major:minor -> mount id
+    number = f"{os.major(device)}:{os.minor(device)}"
+    if number not in mounts:
+        mounts[number] = str(20 + len(lines))
+        lines.append(f"{mounts[number]} 1 {number} / /mnt/{len(lines)} rw,relatime shared:1 - tmpfs tmpfs rw")
+        mountinfo.write_text("\n".join(lines) + "\n")
+    (base / "fdinfo" / str(fd)).write_text(f"pos:\t0\nflags:\t0100002\nmnt_id:\t{mounts[number]}\n"
+                                           + ("" if inode is None else f"ino:\t{inode}\n"))
+
+
+def holder_link(proc, pid, node, fd=3, via=None):
+    """<proc>/<pid>/fd/<fd>: a process holding node open, by its path or
+    by via (the same node seen through a chroot's /dev)."""
+    st = os.stat(node)
+    fd_entry(proc, pid, fd, via or node, st.st_dev, st.st_ino)
+
+
+class Readers:
+    """Stands in for Daemon.spawn_reader and records the nodes. Each reader
+    runs (pid 4242, poll None) until ended and says nothing: its stdout is a
+    pipe nobody writes to. Hung up, or at the test's end, its read_mic
+    thread reads the end, says goodbye and closes it. Set fail to what
+    starting one raises."""
+
+    def __init__(self):
+        self.nodes = []
+        self.started = []  # (reader, its stderr file)
+        self.feeds = {}    # reader -> the write end of its stdout
+        self.fail = None   # what starting one raises
+
+    def __call__(self, node):
+        if self.fail:
+            raise self.fail
+        out, feed = os.pipe()
+        reader = mock.Mock(pid=4242, args=[sys.executable, str(hb.MIC), node],
+                           stdout=os.fdopen(out, "rb", buffering=0))
+        reader.poll.return_value = None
+        reader.wait.return_value = 0
+        errors = io.BytesIO()
+        self.nodes.append(node)
+        self.started.append((reader, errors))
+        self.feeds[reader] = feed
+        return reader, errors
+
+    def hang_up(self, reader):
+        os.close(self.feeds.pop(reader))
+
+    def close(self):
+        for reader in list(self.feeds):
+            self.hang_up(reader)
+
+
+class Overlays:
+    """Stands in for Daemon.spawn_overlay. Each overlay runs (poll None)
+    until the test says how it ended; what is written to any stdin is in
+    written, in order. Set fail to what starting one raises."""
+
+    def __init__(self):
+        self.started = []  # (overlay, its stderr file)
+        self.written = []
+        self.fail = None
+
+    def __call__(self):
+        if self.fail:
+            raise self.fail
+        overlay = mock.Mock()
+        overlay.poll.return_value = None
+        overlay.stdin.write.side_effect = lambda data: self.written.append(data) or len(data)
+        errors = io.BytesIO()
+        self.started.append((overlay, errors))
+        return overlay, errors
+
+
+class MicCase(TempDirTest):
+    """A daemon over fake pads (hidraw, and their nodes under dev),
+    processes (proc) and the mute button's parameter, its readers faked. A
+    node is a plain file. No tests of its own: those that need it derive
+    from it."""
+
+    def setUp(self):
+        super().setUp()
+        self.hidraw, self.dev, self.proc = self.tmp / "hidraw", self.tmp / "dev", self.tmp / "proc"
+        for tree in (self.hidraw, self.dev, self.proc):
+            tree.mkdir()
+        self.param, self.kept = self.tmp / "param", self.tmp / "mute"
+        self.param.write_text("N\n")
+        self.run = Recorder()
+        self.clock = Clock()
+        self.d = self.daemon()
+        self.readers = self.d.spawn_reader = Readers()
+        self.addCleanup(self.readers.close)
+
+    def daemon(self):
+        return hb.Daemon("batocera/test", {}, run=self.run, now=self.clock, hidraw=self.hidraw,
+                         mute_param=self.param, mute_kept=self.kept, proc=self.proc, dev=self.dev)
+
+    def node(self, n):
+        return str(self.dev / f"hidraw{n}")
+
+    def pad(self, n, mac, battery=95, hid_id=BLUETOOTH):
+        pad_tree(self.hidraw, n, mac, battery, hid_id)
+        Path(self.node(n)).touch()
+
+    def holder(self, pid, node, fd=3, via=None):
+        holder_link(self.proc, pid, node, fd, via)
+
+    def mic(self, **over):
+        self.d.on_mqtt("batocera/test/mic " + json.dumps({**json.loads(MIC), **over}))
+
+    def mic_states(self):
+        return [json.loads(p) for t, p in self.run.published() if t == "batocera/test/mic_state"]
+
+    def state(self):
+        return self.mic_states()[-1]
+
+    def state_of(self, pad=GREY):
+        return next(p["state"] for p in self.state()["pads"] if p["id"] == pad)
+
+    def step(self, seconds):
+        self.clock.t += seconds
+        self.d.run_timers()
+
+    def listen(self):
+        """GREY on hidraw2, named: its reader, listening."""
+        self.pad(2, GREY)
+        with self.assertLogs(hb.log, "INFO"):
+            self.mic()
+        self.assertEqual(self.state_of(), "listening")
+        return self.readers.started[-1][0]
+
+
+class MicTest(MicCase):
+    """The pads Home Assistant names listen, one mic.py each, while the
+    driver is proven to ignore their microphone and nobody else reads them."""
+
+    def test_subscribes_to_mic(self):
+        with mock.patch.object(hb.subprocess, "Popen") as popen:
+            self.d.spawn_sub()
+        args = popen.call_args.args[0]
+        topics = [args[i + 1] for i, a in enumerate(args) if a == "-t"]
+        self.assertIn("batocera/test/mic", topics)
+
+    def test_pads(self):
+        self.pad(2, GREY.upper())  # the id is lower case
+        self.pad(3, OTHER, hid_id="0003:0000054C:00000CE6")  # on USB
+        keyboard = self.hidraw / "hidraw4" / "device"
+        keyboard.mkdir(parents=True)
+        (keyboard / "uevent").write_text("DRIVER=hid-generic\nHID_ID=0003:0000046D:0000C31C\n"
+                                         "HID_NAME=Logitech USB Keyboard\nHID_UNIQ=\n")
+        (self.hidraw / "hidraw5" / "device").mkdir(parents=True)  # no uevent
+        self.assertEqual(hb.pads(self.hidraw),
+                         {GREY: hb.Pad("/dev/hidraw2", "DualSense Wireless Controller", 95)})
+        shutil.rmtree(self.hidraw / "hidraw2" / "device" / "power_supply")
+        self.assertIsNone(hb.pads(self.hidraw)[GREY].battery)
+        self.assertEqual(hb.pads(self.tmp / "nowhere"), {})
+
+    def test_a_device_name_that_is_not_utf_8(self):
+        self.pad(2, GREY)
+        keyboard = self.hidraw / "hidraw4" / "device"
+        keyboard.mkdir(parents=True)
+        (keyboard / "uevent").write_bytes(b"HID_ID=0003:0000046D:0000C31C\nHID_NAME=Cl\xe9 USB\nHID_UNIQ=\n")
+        self.d.mic_scan()  # on every box, every PADS_EVERY s, the microphone on or off
+        self.assertEqual(self.state_of(), "off")
+        self.assertEqual(self.d.timers["mic"][0], self.clock.t + hb.PADS_EVERY)
+
+    def test_hidraw_holders(self):
+        self.pad(2, GREY)
+        self.pad(3, OTHER)
+        (self.dev / "null").touch()
+        self.holder(101, self.node(2))
+        self.holder(102, self.dev / "null", fd=0)
+        self.holder(102, self.node(3), fd=4)
+        self.holder("self", self.node(2))
+        (self.proc / "103").mkdir()  # no fd: gone meanwhile
+        nodes = [self.node(2), self.node(3)]
+        self.assertEqual(hb.hidraw_holders(nodes, self.proc), {self.node(2): {101}, self.node(3): {102}})
+        self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {self.node(2): {101}})
+        self.assertEqual(hb.hidraw_holders([self.dev / "hidraw9"], self.proc), {})  # its pad gone
+
+    def test_a_pad_held_through_another_path_is_busy(self):
+        self.pad(2, GREY)
+        # An emulator in a chroot, the box's /dev bound in it: the same
+        # inode, by another path.
+        self.holder(900, self.node(2), via=self.tmp / "chroot" / "dev" / "hidraw2")
+        self.mic()
+        self.assertEqual(self.readers.nodes, [])
+        self.assertEqual(self.state_of(), "busy")
+
+    def test_the_same_inode_number_on_another_filesystem_holds_nothing(self):
+        self.pad(2, GREY)
+        node = os.stat(self.node(2))
+        other = os.makedev(os.major(node.st_dev), os.minor(node.st_dev) + 1)
+        fd_entry(self.proc, 900, 3, self.tmp / "elsewhere" / "file", other, node.st_ino)
+        self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {})
+
+    def test_a_pad_held_in_a_container_by_its_name_is_busy(self):
+        self.pad(2, GREY)
+        node = os.stat(self.node(2))
+        # Docker's --device: a node of its own, made with mknod on the
+        # container's /dev (another mount, another inode), by the same name.
+        other = os.makedev(os.major(node.st_dev), os.minor(node.st_dev) + 1)
+        fd_entry(self.proc, 900, 3, self.node(2), other, node.st_ino + 1)
+        self.mic()
+        self.assertEqual(self.readers.nodes, [])
+        self.assertEqual(self.state_of(), "busy")
+
+    def test_a_kernel_without_ino_in_fdinfo_compares_the_links(self):
+        self.pad(2, GREY)
+        node = os.stat(self.node(2))
+        fd_entry(self.proc, 900, 3, self.node(2), node.st_dev, None)
+        fd_entry(self.proc, 901, 3, self.tmp / "chroot" / "dev" / "hidraw2", node.st_dev, None)
+        self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {self.node(2): {900}})
+
+    def test_what_goes_away_meanwhile_holds_nothing(self):
+        self.pad(2, GREY)
+        bound = self.tmp / "chroot" / "dev" / "hidraw2"  # by another path: told by the inode alone
+        self.holder(900, self.node(2), via=bound)
+        (self.proc / "900" / "fdinfo" / "3").unlink()  # the descriptor closed after its link was read
+        self.holder(901, self.node(2), via=bound)
+        (self.proc / "901" / "mountinfo").unlink()  # the process gone after its descriptors were read
+        self.holder(902, self.node(2), via=bound)
+        self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {self.node(2): {902}})
+
+    def test_no_descriptor_is_followed_to_its_file(self):
+        self.pad(2, GREY)
+        (self.dev / "null").touch()
+        self.holder(900, self.node(2))
+        self.holder(900, self.dev / "null", fd=4)
+        stat = os.stat
+
+        def own_nodes_only(path, *args, **kwargs):  # what a descriptor has open may be on a hung mount
+            self.assertNotIn(str(self.proc), str(path))
+            return stat(path, *args, **kwargs)
+        with mock.patch.object(hb.os, "stat", own_nodes_only):
+            self.assertEqual(hb.hidraw_holders([self.node(2)], self.proc), {self.node(2): {900}})
+
+    def unseen(self, pid):
+        """os.listdir, but the descriptors of pid cannot be seen (EACCES)."""
+        listdir = os.listdir
+
+        def unseen(path):
+            if Path(path) == self.proc / str(pid) / "fd":
+                raise PermissionError(13, "Permission denied", str(path))
+            return listdir(path)
+        return mock.patch.object(hb.os, "listdir", unseen)
+
+    def test_holders_that_cannot_be_seen(self):
+        self.pad(2, GREY)
+        self.pad(3, OTHER)
+        self.holder(101, self.node(2))
+        self.holder(102, self.node(2))
+        nodes = [self.node(2), self.node(3)]
+        with self.unseen(102):
+            with mock.patch.object(hb.os, "geteuid", return_value=0), \
+                    self.assertLogs(hb.log, "DEBUG") as logs:  # root sees all but what an LSM hides
+                self.assertEqual(hb.hidraw_holders(nodes, self.proc), {self.node(2): {101}})
+            self.assertEqual(logs.output, [
+                "DEBUG:ha-batocera:the descriptors of 102 cannot be seen: taken for no holder"])
+            with mock.patch.object(hb.os, "geteuid", return_value=1000):  # not root: unknown is held
+                self.assertEqual(hb.hidraw_holders(nodes, self.proc),
+                                 {self.node(2): {101, 102}, self.node(3): {102}})
+
+    def test_the_driver_s_proof_is_mic_py_s(self):
+        self.assertEqual(hb.MUTE_PARAM, Path(hb.mic.MUTE_PARAM))
+        self.assertEqual(hb.Daemon("batocera/test", {}).mute_param, hb.MUTE_PARAM)
+
+    def test_mic_config(self):
+        self.assertEqual(hb.mic_config(MIC), json.loads(MIC))
+        with self.assertNoLogs(hb.log):
+            self.assertIsNone(hb.mic_config(""))
+            self.assertIsNone(hb.mic_config("(null)"))  # mosquitto_sub's empty payload
+        bad = ["not json", "[]"] + [json.dumps({**json.loads(MIC), **over}) for over in (
+            {"pads": GREY}, {"pads": [GREY, "x"]}, {"need": 13}, {"window": 0}, {"window": 61},
+            {"threshold": True}, {"threshold": 5})]
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            for payload in bad:
+                self.assertIsNone(hb.mic_config(payload), payload)
+        self.assertEqual(len(logs.output), len(bad))
+
+    def test_a_reader_is_mic_py_on_the_node(self):
+        self.assertTrue(hb.MIC.is_file())
+        with mock.patch.object(hb.subprocess, "Popen") as popen:
+            reader, errors = hb.Daemon.spawn_reader(self.d, "/dev/hidraw2")
+        errors.close()
+        self.assertIs(reader, popen.return_value)
+        self.assertEqual(popen.call_args.args[0], [sys.executable, str(hb.MIC), "/dev/hidraw2"])
+        self.assertEqual(popen.call_args.kwargs, {"stdin": subprocess.DEVNULL,
+                                                  "stdout": subprocess.PIPE, "stderr": errors,
+                                                  "env": self.d.env})
+
+    def test_a_reader_that_cannot_be_spawned_leaves_no_file_open(self):
+        errors = mock.Mock()
+        with mock.patch.object(hb.tempfile, "TemporaryFile", return_value=errors), \
+                mock.patch.object(hb.subprocess, "Popen", side_effect=OSError(12, "Cannot allocate memory")):
+            with self.assertRaises(OSError):
+                hb.Daemon.spawn_reader(self.d, "/dev/hidraw2")
+        errors.close.assert_called_once()
+
+    def test_a_reader_that_cannot_start_is_failed_then_tried_again(self):
+        self.pad(2, GREY)
+        self.readers.fail = OSError(24, "Too many open files")
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.mic()
+        self.assertEqual(logs.output, [f"WARNING:ha-batocera:reader of {GREY} could not start: "
+                                       "[Errno 24] Too many open files"])
+        self.assertEqual(self.d.readers, {})
+        self.assertEqual(self.state_of(), "failed")
+        self.assertEqual(self.param.read_text(), "N\n")  # no reader: the button as it was
+        self.assertFalse(self.kept.exists())
+        with self.assertNoLogs(hb.log):
+            self.step(hb.MIC_SCAN)  # not again before MIC_RETRY
+        self.assertEqual(self.state_of(), "failed")
+        self.readers.fail = None
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_RETRY)
+        self.assertEqual(self.readers.nodes, [self.node(2)])
+        self.assertEqual(self.state_of(), "listening")
+
+    def test_reports_the_pads_while_off(self):
+        self.pad(2, GREY)
+        self.d.mic_scan()
+        self.assertEqual(self.state(), {"driver": "ok", "opus": True, "pads": [
+            {"id": GREY, "name": "DualSense Wireless Controller", "battery": 95, "state": "off"}]})
+        [pub] = [cmd for cmd, _ in self.run.calls if "batocera/test/mic_state" in cmd]
+        self.assertIn("-r", pub)
+        self.assertEqual(self.readers.nodes, [])
+        self.assertEqual(self.d.timers["mic"][0], self.clock.t + hb.PADS_EVERY)
+        self.d.mic_scan()
+        self.assertEqual(len(self.mic_states()), 1)
+
+    def test_listens_to_the_pads_named(self):
+        self.pad(2, GREY)
+        with self.assertLogs(hb.log, "INFO") as logs:
+            self.mic()
+        self.assertEqual(logs.output,
+                         [f"INFO:ha-batocera:reader of {GREY} started on {self.node(2)}"])
+        self.assertEqual(self.readers.nodes, [self.node(2)])
+        self.assertEqual(self.state_of(), "listening")
+        self.assertEqual(self.param.read_text(), "Y")  # the mute button does nothing
+        self.assertEqual(self.kept.read_text(), "N\n")  # what it was, beyond this daemon's life
+        self.assertEqual(self.d.timers["mic"][0], self.clock.t + hb.MIC_SCAN)
+        with self.assertNoLogs(hb.log):
+            self.mic()
+        self.assertEqual(self.readers.nodes, [self.node(2)])
+
+    def test_off_ends_the_readers_and_restores_the_button(self):
+        reader = self.listen()
+        node = Path(self.node(2))
+        node.touch()
+        with self.assertLogs(hb.log, "INFO") as logs:
+            self.d.on_mqtt("batocera/test/mic (null)")
+        self.assertEqual(logs.output, [f"INFO:ha-batocera:reader of {GREY} ended (off): rc 0"])
+        reader.terminate.assert_called_once()
+        self.assertEqual(node.read_bytes(), b"")  # status 0: it turned the microphone off itself
+        self.assertEqual(self.state_of(), "off")
+        self.assertEqual(self.param.read_text(), "N\n")
+        self.assertFalse(self.kept.exists())
+
+    def test_a_crash_leaves_the_button_s_value_to_the_next_daemon(self):
+        self.listen()
+        # Killed or crashed: no mic_end, the parameter stays Y. The next one
+        # puts back what was there before, not the Y it finds.
+        with mock.patch.object(hb, "running_launcher", return_value=None):
+            self.daemon().boot()
+        self.assertEqual(self.param.read_text(), "N\n")
+        self.assertFalse(self.kept.exists())
+
+    def test_a_reader_that_does_not_end_is_killed(self):
+        reader = self.listen()
+        node = Path(self.node(2))
+        node.touch()
+        reader.wait.side_effect = [subprocess.TimeoutExpired("mic.py", hb.READER_GRACE), -9]
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.on_mqtt("batocera/test/mic (null)")
+        self.assertEqual(reader.wait.call_args_list[0], mock.call(timeout=hb.READER_GRACE))
+        reader.kill.assert_called_once()
+        self.assertEqual(self.d.readers, {})
+        self.assertEqual(node.read_bytes(), OFF)  # killed, it could not: the daemon did
+
+    def test_a_reader_dead_before_it_is_ended_gets_the_off_report(self):
+        reader = self.listen()
+        node = Path(self.node(2))
+        node.touch()
+        reader.wait.return_value = -11  # dead by itself, its goodbye not yet heard
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.on_mqtt("batocera/test/mic (null)")
+        reader.kill.assert_not_called()
+        self.assertEqual(node.read_bytes(), OFF)
+        with self.assertNoLogs(hb.log):
+            self.d.mic_gone((GREY, reader))  # the goodbye, of a reader no longer the pad's: dropped
+        self.assertEqual(node.read_bytes(), OFF)
+
+    def test_a_stock_driver_gets_no_off_report(self):
+        reader = self.listen()
+        node = Path(self.node(2))
+        node.touch()
+        self.param.unlink()  # the patched driver gone
+        reader.wait.side_effect = [subprocess.TimeoutExpired("mic.py", hb.READER_GRACE), -9]
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        reader.kill.assert_called_once()
+        self.assertEqual(self.state_of(), "off")
+        self.assertEqual(node.read_bytes(), b"")
+
+    def test_stock_driver_sends_nothing(self):
+        self.param.unlink()
+        self.pad(2, GREY)
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.mic()
+            self.step(hb.MIC_SCAN)
+            self.step(hb.MIC_SCAN)
+        self.assertEqual(len(logs.output), 1)
+        self.assertEqual(self.readers.nodes, [])
+        self.assertEqual(self.state()["driver"], "stock")
+        self.assertEqual(self.state_of(), "off")
+        self.assertFalse(self.param.exists())
+
+    def test_a_pad_that_goes_and_comes_back_on_another_node(self):
+        reader = self.listen()
+        Path(self.node(2)).touch()  # a node that is no longer the pad's: nothing goes to it
+        shutil.rmtree(self.hidraw / "hidraw2")
+        reader.wait.return_value = 1
+        self.readers.started[0][1].write(b"mic: the pad is gone\n")
+        self.readers.hang_up(reader)
+        goodbye = self.d.inbox.get(timeout=10)
+        self.assertEqual(goodbye, (self.d.mic_gone, (GREY, reader)))
+        with self.assertLogs(hb.log, "WARNING"):
+            goodbye[0](goodbye[1])
+        self.assertEqual(self.state()["pads"], [
+            {"id": GREY, "name": "", "battery": None, "state": "absent"}])
+        self.assertEqual(Path(self.node(2)).read_bytes(), b"")
+        self.assertEqual(self.param.read_text(), "N\n")
+        for _ in range(3):
+            self.step(hb.MIC_SCAN)
+        self.assertEqual(self.readers.nodes, [self.node(2)])
+        self.pad(5, GREY)
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        self.assertEqual(self.readers.nodes, [self.node(2), self.node(5)])
+        self.assertEqual(self.state_of(), "listening")
+
+    def test_off_ends_the_reader_of_a_pad_already_gone(self):
+        reader = self.listen()
+        shutil.rmtree(self.hidraw / "hidraw2")  # gone, and its reader has not said so yet
+        with self.assertLogs(hb.log, "INFO") as logs:
+            self.d.on_mqtt("batocera/test/mic (null)")
+        self.assertEqual(logs.output, [f"INFO:ha-batocera:reader of {GREY} ended (absent): rc 0"])
+        reader.terminate.assert_called_once()
+        self.assertEqual(self.d.readers, {})
+        self.assertEqual(self.param.read_text(), "N\n")
+        with self.assertNoLogs(hb.log):
+            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 0 0"))  # its last line, queued meanwhile
+
+    def test_another_reader_of_the_hidraw_ends_ours(self):
+        first = self.listen()
+        self.holder(4242, self.node(2))  # its own reader
+        self.step(hb.MIC_SCAN)
+        self.assertEqual(self.state_of(), "listening")
+        self.holder(900, self.node(2))
+        with self.assertLogs(hb.log, "INFO") as logs:
+            self.step(hb.MIC_SCAN)
+        self.assertEqual(logs.output, [f"INFO:ha-batocera:reader of {GREY} ended (busy): rc 0"])
+        first.terminate.assert_called_once()
+        self.assertEqual(self.state_of(), "busy")
+        self.step(hb.MIC_SCAN)  # still held: no reader starts
+        self.assertEqual(len(self.readers.nodes), 1)
+        self.assertEqual(self.state_of(), "busy")
+        shutil.rmtree(self.proc / "900")
+        shutil.rmtree(self.proc / "4242")  # gone with the reader that was ended
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        self.assertEqual(len(self.readers.nodes), 2)
+        self.assertEqual(self.state_of(), "listening")
+
+    def test_a_pad_held_open_starts_no_reader(self):
+        self.pad(2, GREY)
+        self.holder(900, self.node(2))
+        self.mic()
+        self.assertEqual(self.readers.nodes, [])
+        self.assertEqual(self.state_of(), "busy")
+
+    def test_a_game_start_looks_at_once(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.start(os.getpid(), "megadrive", "libretro", "", "/x/Bare.zip")
+        self.assertEqual(self.mic_states(), [])  # the microphone off: nothing looked at
+        self.listen()
+        self.holder(900, self.node(2))
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.start(os.getpid(), "megadrive", "libretro", "", "/x/Bare.zip")
+        self.assertEqual(self.state_of(), "busy")
+
+    def test_a_reader_that_dies_is_failed_then_tried_again(self):
+        self.listen()
+        node = Path(self.node(2))
+        node.touch()
+        reader, errors = self.readers.started[0]
+        reader.wait.return_value = 1
+        errors.write(b"mic: [Errno 19] No such device\n")
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.mic_gone((GREY, reader))
+        self.assertIn("rc 1 mic: [Errno 19] No such device", logs.output[0])
+        self.assertEqual(node.read_bytes(), OFF)  # what it may not have sent, sent again
+        self.assertEqual(self.state_of(), "failed")
+        self.step(hb.MIC_SCAN)
+        self.assertEqual(self.readers.nodes, [self.node(2)])
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_RETRY)
+        self.assertEqual(len(self.readers.nodes), 2)
+        self.assertEqual(self.state_of(), "listening")
+
+    def test_an_ended_reader_s_goodbye_does_not_end_its_successor(self):
+        first = self.listen()
+        self.holder(900, self.node(2))
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        shutil.rmtree(self.proc / "900")
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        second = self.readers.started[1][0]
+        with self.assertNoLogs(hb.log):
+            self.d.mic_gone((GREY, first))
+        self.assertEqual(self.state_of(), "listening")
+        self.assertIs(self.d.readers[GREY][0], second)
+        second.terminate.assert_not_called()
+        second.wait.assert_not_called()
+
+    def test_no_opus_no_reader(self):
+        class NoOpus(Recorder):
+            def __call__(self, cmd, input=None, **kwargs):
+                out = super().__call__(cmd, input, **kwargs)
+                if "--check" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"mic: libopus.so.0: not found")
+                return out
+
+        self.d.run = self.run = NoOpus()
+        self.pad(2, GREY)
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.mic()
+            self.step(hb.MIC_SCAN)
+            self.step(hb.MIC_SCAN)
+        self.assertEqual(len(logs.output), 1)  # one warning, no retry storm
+        self.assertIn("libopus.so.0", logs.output[0])
+        self.assertIs(self.state()["opus"], False)
+        self.assertEqual(self.state_of(), "failed")
+        self.assertEqual(self.readers.nodes, [])
+        checks = [cmd for cmd, _ in self.run.calls if "--check" in cmd]
+        self.assertEqual(checks, [[sys.executable, str(hb.MIC), "--check"]])
+
+    def test_muted_is_said(self):
+        reader = self.listen()
+        self.d.on_mic((GREY, reader, "-inf -inf 0 0 ? 0"))  # no state report yet
+        self.step(hb.MIC_SCAN)
+        self.assertEqual(self.state_of(), "listening")
+        self.d.on_mic((GREY, reader, "-inf -inf 0 0 1 0"))
+        self.step(hb.MIC_SCAN)
+        self.assertEqual(self.state_of(), "muted")
+        self.d.on_mic((GREY, reader, "-50.0 -40.0 99 0 0 0"))
+        self.step(hb.MIC_SCAN)
+        self.assertEqual(self.state_of(), "listening")
+        self.d.on_mic((GREY, reader, "-inf -inf 0 0 1 0"))
+        with self.assertLogs(hb.log, "INFO"):  # off, then on again: a reader of its own
+            self.d.on_mqtt("batocera/test/mic (null)")
+            self.mic()
+        self.step(hb.MIC_SCAN)
+        self.assertEqual(self.state_of(), "listening")  # until its own line says otherwise
+
+    def test_a_reader_that_hears_nothing_is_warned_of_once(self):
+        reader = self.listen()
+        with self.assertNoLogs(hb.log):
+            self.d.on_mic((GREY, reader, "-inf -inf 0 0 1 0"))  # muted: no audio is right
+            self.d.on_mic((GREY, reader, "-50.0 -40.0 99 0 0 0"))
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.on_mic((GREY, reader, "-inf -inf 0 0 0 0"))  # nothing streamed
+            self.d.on_mic((GREY, reader, "-inf -inf 0 0 ? 0"))
+            self.d.on_mic((GREY, reader, "-inf -inf 0 0 0 87"))  # every report failed
+        self.assertEqual(logs.output, [f"WARNING:ha-batocera:reader of {GREY}: no audio decoded in a "
+                                       "second, 0 reports would not decode"])
+        with self.assertLogs(hb.log, "INFO"):  # off, then on again: a reader of its own
+            self.d.on_mqtt("batocera/test/mic (null)")
+            self.mic()
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.on_mic((GREY, self.readers.started[-1][0], "-inf -inf 0 0 0 99"))
+        self.assertEqual(logs.output, [f"WARNING:ha-batocera:reader of {GREY}: no audio decoded in a "
+                                       "second, 99 reports would not decode"])
+
+    def test_leaving_ends_the_readers(self):
+        reader = self.listen()
+        with self.assertLogs(hb.log, "INFO") as logs:
+            self.d.mic_end()
+        self.assertEqual(logs.output, [f"INFO:ha-batocera:reader of {GREY} ended (leaving): rc 0"])
+        reader.terminate.assert_called_once()
+        self.assertEqual(self.param.read_text(), "N\n")
+        self.assertFalse(self.kept.exists())
+        self.assertEqual(self.state_of(), "off")
+
+
+class YellTest(MicCase):
+    """A room loud for long is a yell: need of the last window seconds
+    above the threshold, published, the triangle drawn, then deaf."""
+
+    def setUp(self):
+        super().setUp()
+        self.listen()
+        self.d.spawn_overlay = Overlays()
+
+    def hear(self, db, pad=GREY, times=1):
+        """A second of the pad's reader at db dBFS RMS, times over."""
+        for _ in range(times):
+            self.clock.t += 1
+            self.d.on_mic((pad, self.d.readers[pad][0], f"{db:.1f} -3.0 99 0 0 0"))
+
+    def yells(self):
+        return [p for t, p in self.run.published() if t == "batocera/test/yell"]
+
+    def test_sustained_yelling_is_a_yell(self):
+        self.hear(-15, times=7)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15)
+        self.assertEqual([json.loads(p) for p in self.yells()], [
+            {"at": hb.iso(self.clock.t), "pad": GREY, "levels": [-15.0] * 8, "threshold": -25}])
+        self.assertNotIn("-r", self.run.calls[-1][0])
+        self.assertEqual(self.d.spawn_overlay.written, [b"warn 6\n"])
+
+    def test_the_triangle_is_drawn_before_the_broker_is_told(self):
+        drawn = []  # what the overlay had been told when the yell went out
+        pub = self.d.pub
+
+        def told(leaf, payload, retain=True):
+            if leaf == "yell":
+                drawn.append(list(self.d.spawn_overlay.written))
+            pub(leaf, payload, retain)
+        self.d.pub = told
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+        self.assertEqual(drawn, [[b"warn 6\n"]])  # a broker slow to answer delays no triangle
+
+    def test_need_of_window(self):                 # 8 of the last 12, not 8 in a row
+        for db, times in ((-15, 4), (-50, 4), (-15, 3)):
+            self.hear(db, times=times)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15)
+        self.assertEqual(json.loads(self.yells()[0])["levels"], [-15.0] * 4 + [-50.0] * 4 + [-15.0] * 4)
+
+    def test_deaf_after_a_yell(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)                # the yell, at t0
+            self.hear(-15, times=29)               # t0 + 1 … t0 + 29: deaf
+            self.assertEqual(len(self.yells()), 1)
+            self.hear(-15, times=7)                # t0 + 30 … t0 + 36: a new window fills
+            self.assertEqual(len(self.yells()), 1)
+            self.hear(-15)                         # its eighth second
+        self.assertEqual(len(self.yells()), 2)
+
+    def test_a_single_shout_is_not(self):
+        for _ in range(5):
+            self.hear(-15, times=3)
+            self.hear(-50, times=12)
+        self.assertEqual(self.yells(), [])
+
+    def test_at_the_threshold_is_not_above(self):
+        self.hear(-25.0, times=12)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-24.9, times=8)
+        self.assertEqual(len(self.yells()), 1)
+
+    def test_deaf_while_a_sentence_plays(self):
+        player = mock.Mock()
+        player.poll.return_value = None
+        self.d.saying = (player, io.BytesIO())
+        self.hear(-15, times=12)
+        self.assertEqual(self.yells(), [])
+        self.assertEqual(self.d.windows, {})       # every window empty
+        player.poll.return_value = 0
+        self.d.tick()
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+        self.assertEqual(len(self.yells()), 1)
+
+    def test_the_windows_restart_empty_after_a_sentence(self):
+        self.hear(-15, times=7)
+        player = mock.Mock()
+        player.poll.return_value = None
+        self.d.saying = (player, io.BytesIO())
+        self.hear(-15)                             # the box's own voice, heard by the pad
+        player.poll.return_value = 0
+        self.d.tick()
+        self.hear(-15)
+        self.assertEqual(self.yells(), [])
+
+    def test_the_windows_restart_empty_after_a_yell(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+        self.clock.t += hb.MIC_DEAF                # deaf, and no line came meanwhile
+        self.hear(-15)
+        self.assertEqual(len(self.yells()), 1)
+
+    def test_every_pad_has_its_window_and_a_yell_empties_all(self):
+        self.pad(3, OTHER)
+        with self.assertLogs(hb.log, "INFO"):
+            self.mic(pads=[GREY, OTHER])
+        for _ in range(7):
+            self.hear(-15, GREY)
+            self.hear(-15, OTHER)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, GREY)
+        self.assertEqual([json.loads(p)["pad"] for p in self.yells()], [GREY])
+        self.hear(-15, OTHER)
+        self.assertEqual(len(self.yells()), 1)
+
+    def test_levels_are_logged(self):
+        with self.assertLogs(hb.mic_log, "INFO") as logs:
+            self.hear(-53.3)
+        self.assertEqual(logs.output, [f"INFO:ha-batocera.mic:{GREY} -53.3 -3.0 99 0"])
+        self.d.deaf_until = self.clock.t + hb.MIC_DEAF
+        with self.assertLogs(hb.mic_log, "INFO") as logs:
+            self.hear(-53.3)
+        self.assertEqual(logs.output, [f"INFO:ha-batocera.mic:{GREY} -53.3 -3.0 99 0"])
+
+    def test_silence_is_null_in_the_levels(self):
+        self.hear(-math.inf, times=4)
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+        [payload] = self.yells()
+        self.assertNotIn("Infinity", payload)
+        self.assertEqual(json.loads(payload)["levels"], [None] * 4 + [-15.0] * 8)
+
+    def test_new_settings_restart_the_windows(self):
+        self.hear(-15, times=7)
+        self.mic(threshold=-30)
+        self.hear(-15)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=7)
+        self.assertEqual([json.loads(p)["threshold"] for p in self.yells()], [-30])
+
+    def test_a_busy_pad_starts_over(self):
+        self.hear(-15, times=7)
+        self.holder(900, self.node(2))
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        shutil.rmtree(self.proc / "900")
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        self.hear(-15)
+        self.assertEqual(self.yells(), [])
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=7)
+        self.assertEqual(len(self.yells()), 1)
+
+    def test_a_line_after_off_is_dropped(self):
+        self.hear(-15, times=7)
+        reader = self.d.readers[GREY][0]
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.on_mqtt("batocera/test/mic (null)")
+        self.assertEqual((self.d.windows, self.d.muted), ({}, {}))
+        # Queued before its reader was ended: no settings to hear it by.
+        with self.assertNoLogs(hb.log), self.assertNoLogs(hb.mic_log):
+            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 1 0"))
+        self.assertEqual((self.d.windows, self.d.muted), ({}, {}))
+
+    def test_a_line_after_busy_is_dropped(self):
+        self.hear(-15, times=7)
+        reader = self.d.readers[GREY][0]
+        self.holder(900, self.node(2))
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        self.assertEqual(self.state_of(), "busy")
+        with self.assertNoLogs(hb.log), self.assertNoLogs(hb.mic_log):
+            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 1 0"))
+        self.assertEqual((self.d.windows, self.d.muted), ({}, {}))
+
+    def test_what_is_no_level_is_dropped(self):
+        self.hear(-15, times=3)
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.on_mic((GREY, self.d.readers[GREY][0], "Traceback"))
+        self.assertEqual(len(logs.output), 1)
+        self.assertEqual(list(self.d.windows[GREY]), [-15.0] * 3)
+
+    def test_mic_level(self):
+        self.assertEqual(hb.mic_level("-53.3 -30.1 99 0 0 2"), hb.Level(-53.3, -30.1, 99, 0, False, 2))
+        self.assertIs(hb.mic_level("-53.3 -30.1 99 0 1 0").muted, True)
+        silent = hb.mic_level("-inf -inf 0 0 ? 0")
+        self.assertEqual(silent.rms, -math.inf)
+        self.assertIsNone(silent.muted)
+        self.assertIsInstance(hb.mic_level(hb.mic.Meter().line()), hb.Level)
+        for line in ("", "a b c d e f", "-53.3 -30.1 99 0 0", "-53.3 -30.1 99 0 2 0", "-53.3 -30.1 99 0 0 x"):
+            self.assertIsNone(hb.mic_level(line), line)
+
+    def test_a_box_that_cannot_draw_still_tells(self):
+        overlays = self.d.spawn_overlay
+        overlays.fail = OSError("no overlay.py")
+        with self.assertLogs(hb.log, "INFO") as logs:
+            self.hear(-15, times=8)
+        self.assertEqual(len(self.yells()), 1)
+        self.assertEqual([line for line in logs.output if line.startswith("WARNING")],
+                         ["WARNING:ha-batocera:triangle: no overlay.py"])
+        overlays.fail = None
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=29 + 8)           # deaf, then the next yell
+        self.assertEqual(len(self.yells()), 2)
+        [(overlay, errors)] = overlays.started
+        errors.write(b"overlay: no compositor\n")
+        overlay.poll.return_value = 1
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.tick()
+        self.assertEqual(logs.output, ["WARNING:ha-batocera:triangle: rc 1 overlay: no compositor"])
+        overlay.stdin.close.assert_called_once()
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=29 + 8)
+        self.assertEqual(len(self.yells()), 3)
+        self.assertEqual(len(overlays.started), 2)
+
+    def test_an_overlay_that_reads_nothing_never_blocks_the_loop(self):
+        out, into = os.pipe()  # nobody reads it: a compositor that never answers
+        self.addCleanup(os.close, out)
+        stdin = os.fdopen(into, "wb", buffering=0)
+        self.addCleanup(stdin.close)
+        os.set_blocking(into, False)
+        while stdin.write(bytes(4096)):  # None once the pipe is full
+            pass
+        overlay = mock.Mock(stdin=stdin)
+        overlay.poll.return_value = None
+        self.d.spawn_overlay = lambda: (overlay, io.BytesIO())
+        with self.assertLogs(hb.log, "INFO") as logs:
+            self.hear(-15, times=8)
+        self.assertEqual(len(self.yells()), 1)
+        self.assertIn("WARNING:ha-batocera:triangle: the overlay reads no more", logs.output)
+
+    def test_the_overlay_is_overlay_py_on_the_compositor(self):
+        self.assertTrue(hb.OVERLAY.is_file())
+        out, into = os.pipe()
+        self.addCleanup(os.close, out)
+        with mock.patch.object(hb.subprocess, "Popen") as popen:
+            popen.return_value.stdin = os.fdopen(into, "wb", buffering=0)
+            overlay, errors = hb.Daemon.spawn_overlay(self.d)
+        self.addCleanup(overlay.stdin.close)
+        errors.close()
+        self.assertEqual(popen.call_args.args[0], [sys.executable, str(hb.OVERLAY)])
+        self.assertEqual(popen.call_args.kwargs, {
+            "stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL, "stderr": errors, "bufsize": 0,
+            "env": {"WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": "/var/run"}})
+        self.assertFalse(os.get_blocking(into))  # a write never waits for it
+
+    def test_a_real_overlay_without_a_compositor_tells_why(self):
+        del self.d.spawn_overlay  # the real one, on a socket that is not there: never the TV's
+        nowhere = {"WAYLAND_DISPLAY": str(self.tmp / "no-compositor"), "XDG_RUNTIME_DIR": str(self.tmp)}
+        with mock.patch.object(hb, "WAYLAND", nowhere), self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+        self.assertEqual(self.d.overlay[0].wait(timeout=20), 1)
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.tick()
+        self.assertRegex(logs.output[0],
+                         r"^WARNING:ha-batocera:triangle: rc 1 overlay: .*No such file or directory")
+        self.assertIsNone(self.d.overlay)
+
+    def test_leaving_ends_the_overlay(self):
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+            self.d.mic_end()
+        [(overlay, _)] = self.d.spawn_overlay.started
+        overlay.stdin.close.assert_called_once()  # at EOF it leaves by itself
+        overlay.wait.assert_not_called()
+
+    def test_mic_log_handler(self):
+        path = self.tmp / "ha-batocera-mic.log"
+        handler = hb.mic_log_handler(self.tmp / "ha-batocera.log")
+        self.addCleanup(handler.close)
+        self.assertEqual((handler.baseFilename, handler.maxBytes, handler.backupCount),
+                         (str(path), 5 * 1024 * 1024, 1))
+        self.assertFalse(path.exists())  # a box that never listens has no such file
+        handler.emit(hb.mic_log.makeRecord("ha-batocera.mic", 20, "", 0, "a level", (), None))
+        self.assertTrue(path.read_text().endswith(" a level\n"))
 
 
 class CatalogTest(TempDirTest):
@@ -1101,16 +2033,19 @@ class EsApiTest(unittest.TestCase):
             self.es.running()
 
 
-class CatalogDaemonTest(unittest.TestCase):
+class CatalogDaemonTest(TempDirTest):
     def setUp(self):
+        super().setUp()
         self.fake = FakeEs()
         self.addCleanup(self.fake.close)
         self.fake.games = json.loads(json.dumps(SYNTHETIC["games"]))
         self.run = Recorder()
         self.clock = Clock()
         self.settings = {}
+        # boot() looks for a mute button value a crash left: never the box's own.
         self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
-                           es=hb.EsApi(self.fake.url), settings=lambda: self.settings)
+                           es=hb.EsApi(self.fake.url), settings=lambda: self.settings,
+                           mute_kept=self.tmp / "mute")
 
     def published(self):
         out = [(t, p) for t, p in self.run.published() if not t.endswith("/public_web_access")]
@@ -2113,12 +3048,21 @@ class DaemonTest(TempDirTest):
         self.assertEqual(sum(t.endswith("/last_session") for t, _ in self.run.published()), 1)
 
     def fake_launcher(self, *args):
-        """A process with emulatorlauncher's command line, as Batocera runs it."""
+        """A process with emulatorlauncher's command line, as Batocera runs
+        it. Popen returns once the exec has closed the child's close-on-exec
+        descriptors, before the kernel has set the new program's command
+        line, which reads empty meanwhile: it is waited for."""
         script = self.tmp / "emulatorlauncher"
         script.write_text("import time\ntime.sleep(60)\n")
         launcher = subprocess.Popen([sys.executable, str(script), *args])
         self.addCleanup(launcher.wait)
         self.addCleanup(launcher.kill)
+        cmdline = Path(f"/proc/{launcher.pid}/cmdline")
+        deadline = time.monotonic() + 10
+        while str(script).encode() not in cmdline.read_bytes().split(b"\0"):
+            if time.monotonic() > deadline:
+                self.fail(f"no command line for the fake launcher: {cmdline.read_bytes()!r}")
+            time.sleep(0.01)
         return launcher
 
     def test_adopts_a_game_already_running(self):
@@ -2306,8 +3250,20 @@ class ServeTest(TempDirTest):
         self.fake.media["/systems/megadrive/games/a0/media/thumbnail"] = b"PNG"
         self.run = FfmpegRecorder()
         self.clock = Clock()
+        # The pads, the processes and the driver's parameter faked as in
+        # MicCase, the parameter not there until a test writes it; no game
+        # running: serve() never looks at the host's.
+        self.hidraw, self.proc, self.dev = self.tmp / "hidraw", self.tmp / "proc", self.tmp / "dev"
+        for tree in (self.hidraw, self.proc, self.dev):
+            tree.mkdir()
+        self.param = self.tmp / "param"
+        launcher = mock.patch.object(hb, "running_launcher", return_value=None)
+        launcher.start()
+        self.addCleanup(launcher.stop)
         self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
-                           es=hb.EsApi(self.fake.url), settings=dict, screen_every=0)
+                           es=hb.EsApi(self.fake.url), settings=dict, screen_every=0,
+                           hidraw=self.hidraw, mute_param=self.param, mute_kept=self.tmp / "mute",
+                           proc=self.proc, dev=self.dev)
         with self.assertLogs(hb.log, "INFO"):
             self.d.refresh_catalog()
         self.subs = []
@@ -2428,6 +3384,21 @@ class ServeTest(TempDirTest):
         self.thread = threading.Thread(target=lambda: None)  # nothing left to stop
         self.thread.start()
 
+    def test_leaving_says_offline_even_when_the_microphones_fail_to_end(self):
+        self.d.mic_end = mock.Mock(side_effect=RuntimeError("a bug"))
+        sub = self.serve()
+        self.d.inbox.put((None, Stop()))
+        self.thread.join(10)
+        self.assertFalse(self.thread.is_alive())
+        self.assertEqual(repr(self.error), "RuntimeError('a bug')")
+        self.d.mic_end.assert_called_once()
+        self.assertTrue(sub.gone)
+        self.assertEqual(self.run.published()[-2:], [("batocera/test/state", "off"),
+                                                    ("batocera/test/availability", "offline")])
+        self.assertFalse((self.tmp / "events.fifo").exists())
+        self.thread = threading.Thread(target=lambda: None)  # nothing left to stop
+        self.thread.start()
+
     def test_mosquitto_sub_gone_is_started_again(self):
         first = self.serve()
         # The clock moves: the catalog is due meanwhile, and says so too.
@@ -2452,6 +3423,29 @@ class ServeTest(TempDirTest):
                 fifo.write(b"garbage\n")
             self.until(lambda: logs.records)
         self.assertIn("bad hook line: 'garbage'", logs.output[0])
+
+    def test_reader_lines_reach_the_loop(self):
+        pad_tree(self.hidraw, 2, GREY)
+        self.param.write_text("N\n")
+        readers = self.d.spawn_reader = Readers()
+        self.addCleanup(readers.close)
+        self.d.spawn_overlay = Overlays()  # never the real one, on the TV
+        sub = self.serve()
+
+        def state():
+            states = [json.loads(p) for t, p in self.run.published()
+                      if t == "batocera/test/mic_state"]
+            return states[-1]["pads"][0]["state"] if states else None
+
+        with self.assertLogs(hb.log, "INFO"):
+            sub.say("mic", json.dumps({**json.loads(MIC), "need": 1, "window": 1}))
+            self.until(lambda: readers.feeds)
+            [(reader, feed)] = list(readers.feeds.items())
+            os.write(feed, b"-15.0 -3.0 99 0 0 0\n")
+            self.until(lambda: any(t == "batocera/test/yell" for t, _ in self.run.published()))
+            readers.hang_up(reader)
+            self.until(lambda: state() == "failed")
+        self.assertEqual(self.d.spawn_overlay.written, [b"warn 6\n"])
 
 
 FAKE_PUB = """#!{python}
@@ -2544,6 +3538,7 @@ class EndToEndTest(TempDirTest):
         self.assertIn("--will-retain", sub_args)
         self.assertIn("batocera/e2e/cmd", sub_args)
         self.assertIn("batocera/e2e/catalog/index", sub_args)
+        self.assertIn("batocera/e2e/mic", sub_args)
         self.wait_for(lambda p: any(t == "batocera/e2e/catalog/index" for t, _, _ in p))
         [network] = [json.loads(d) for t, d, _ in self.published() if t == "batocera/e2e/network"]
         self.assertEqual(network, {"interface": "eth0", "mac": "38:05:25:0a:0b:0c",
@@ -2558,6 +3553,8 @@ class EndToEndTest(TempDirTest):
 
         daemon.send_signal(signal.SIGTERM)
         self.assertEqual(daemon.wait(timeout=10), 0)
+        self.assertEqual([set(json.loads(d)) for t, d, _ in self.published()
+                          if t == "batocera/e2e/mic_state"], [{"driver", "opus", "pads"}])
         self.assertEqual(self.published()[-3:], [
             ("batocera/e2e/screen", "", str(self.tmp)),
             ("batocera/e2e/state", "off", str(self.tmp)),
@@ -2565,6 +3562,7 @@ class EndToEndTest(TempDirTest):
         ])
         self.assertFalse(self.fifo.exists())
         self.assertNotIn("screenshot", (self.tmp / "daemon.log").read_text())  # turned off
+        self.assertFalse((self.tmp / "ha-batocera-mic.log").exists())  # no pad listened: no levels
 
     def test_daemon_started_during_a_game(self):
         script = self.tmp / "emulatorlauncher"
