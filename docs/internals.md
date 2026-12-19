@@ -190,7 +190,7 @@ Files on the box:
 | `/userdata/system/ha-batocera/ha-batocera.conf` | `device=` and, optionally, `topic_prefix=` (default `batocera`), `screen_every=` and `wake_on_lan=` (`on` or `off`, default `off`) |
 | `/userdata/system/ha-batocera/mosquitto_pub`, `mosquitto_sub` | broker options, one per line: `-h mqtt.example.lan`, `-p 1883`, `-u user`, `-P password`; TLS options such as `--cafile` work too |
 | `/userdata/system/logs/ha-batocera.log` | the daemon's log |
-| `/userdata/system/logs/ha-batocera-mic.log` | a line a second per listening pad: `<pad> <rms> <peak> <frames> <lost>` (dBFS), to set the threshold by; two files of 5 MB at most (`.1` the older) |
+| `/userdata/system/logs/ha-batocera-mic.log` | a line a second per listening pad: `<pad> <rms> <peak> <frames> <lost>` (dBFS), to set the threshold by; two files of 5 MB at most (`.1` the older); made at the first line, so a box whose pads never listened has none |
 | `/userdata/system/ha-batocera/mic.py`, `overlay.py` | the pads' microphone reader and the warning triangle, started by the daemon |
 | `/var/run/ha-batocera.mute` | while a reader runs: the value `ignore_mic_mute_button` had before; gone with the last reader |
 

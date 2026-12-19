@@ -21,4 +21,4 @@ rm -f /userdata/system/services/ha_batocera /userdata/system/scripts/ha_batocera
 # The SSH key Home Assistant installed, if it did.
 sed -i '/ ha-batocera$/d' /userdata/system/.ssh/authorized_keys 2>/dev/null
 rm -rf "$HOME_DIR"
-echo "ha-batocera removed. Its logs are still in /userdata/system/logs/ha-batocera.log and ha-batocera-mic.log"
+echo "ha-batocera removed. Its logs stay in /userdata/system/logs: ha-batocera.log, and ha-batocera-mic.log if a pad listened"

@@ -1099,9 +1099,12 @@ def mic_level(line):
         return None
 
 
-def mic_log_handler(path):
-    """Where mic_log writes: path, and path.1 when it is full."""
-    handler = RotatingFileHandler(path, maxBytes=MIC_LOG_MAX, backupCount=1)
+def mic_log_handler(daemon_log):
+    """Where mic_log writes: ha-batocera-mic.log beside the daemon's log,
+    made at the first level (a box whose pads never listen has none), and
+    its .1 when it is full."""
+    handler = RotatingFileHandler(Path(daemon_log).with_name("ha-batocera-mic.log"),
+                                  maxBytes=MIC_LOG_MAX, backupCount=1, delay=True)
     handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
     return handler
 
@@ -2327,8 +2330,7 @@ def main():
     logging.basicConfig(level=logging.INFO, filename=os.environ.get("HA_BATOCERA_LOG"),
                         format="%(asctime)s %(levelname)s %(message)s")
     if os.environ.get("HA_BATOCERA_LOG"):  # without it, the levels go nowhere
-        mic_log.addHandler(mic_log_handler(
-            Path(os.environ["HA_BATOCERA_LOG"]).with_name("ha-batocera-mic.log")))
+        mic_log.addHandler(mic_log_handler(os.environ["HA_BATOCERA_LOG"]))
     conf = read_conf(HOME / "ha-batocera.conf")
     device = conf.get("device") or socket.gethostname().lower()
     base = f"{conf.get('topic_prefix', 'batocera')}/{device}"

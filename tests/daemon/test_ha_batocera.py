@@ -1493,10 +1493,14 @@ class YellTest(MicCase):
         overlay.wait.assert_not_called()
 
     def test_mic_log_handler(self):
-        handler = hb.mic_log_handler(self.tmp / "ha-batocera-mic.log")
+        path = self.tmp / "ha-batocera-mic.log"
+        handler = hb.mic_log_handler(self.tmp / "ha-batocera.log")
         self.addCleanup(handler.close)
-        self.assertEqual((handler.maxBytes, handler.backupCount), (5 * 1024 * 1024, 1))
-        self.assertTrue((self.tmp / "ha-batocera-mic.log").exists())
+        self.assertEqual((handler.baseFilename, handler.maxBytes, handler.backupCount),
+                         (str(path), 5 * 1024 * 1024, 1))
+        self.assertFalse(path.exists())  # a box that never listens has no such file
+        handler.emit(hb.mic_log.makeRecord("ha-batocera.mic", 20, "", 0, "a level", (), None))
+        self.assertTrue(path.read_text().endswith(" a level\n"))
 
 
 class CatalogTest(TempDirTest):
@@ -3497,7 +3501,7 @@ class EndToEndTest(TempDirTest):
         ])
         self.assertFalse(self.fifo.exists())
         self.assertNotIn("screenshot", (self.tmp / "daemon.log").read_text())  # turned off
-        self.assertTrue((self.tmp / "ha-batocera-mic.log").exists())  # the levels, beside it
+        self.assertFalse((self.tmp / "ha-batocera-mic.log").exists())  # no pad listened: no levels
 
     def test_daemon_started_during_a_game(self):
         script = self.tmp / "emulatorlauncher"
