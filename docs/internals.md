@@ -85,8 +85,8 @@ flowchart LR
   a closed pipe or on an error. When it was killed or died before it could,
   the daemon sends the off report itself (to the pad's own node only), as a
   pad left streaming would fill a process that holds its node with audio it
-  takes for input. A reader that ends by itself is not started again for 30
-  seconds (`failed`).
+  takes for input. A reader that ends by itself, or that cannot be started
+  (a warning in the log), is not started again for 30 seconds (`failed`).
 - The daemon turns a microphone on only when the pads' driver is proven to
   ignore its reports, else they are taken for input. The proof is the
   `ignore_mic_mute_button` parameter of `hid_playstation`
@@ -287,7 +287,8 @@ The `state` of a pad in `mic_state`: `listening` (its reader runs), `muted`
 (its reader runs, the pad's mute button is on), `off`
 (connected, not named, or the driver is `stock`), `absent` (named or read, not
 connected), `busy` (another process holds its node), `failed` (its reader
-ended by itself less than 30 seconds ago, or `libopus` does not load). It is
+ended by itself, or could not be started, less than 30 seconds ago, or
+`libopus` does not load). It is
 published when it changes; when the daemon leaves, every pad is `off`.
 
 `network` is the interface of the IPv4 default route, from `ip -j`, and

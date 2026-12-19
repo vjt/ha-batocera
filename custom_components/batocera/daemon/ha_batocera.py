@@ -1391,8 +1391,8 @@ class Daemon:
                 state = "listening"
             if reader and state not in ("listening", "muted"):
                 self.end_reader(pad, state)
-            elif not reader and state == "listening":
-                self.start_reader(pad, there.node)
+            elif not reader and state == "listening" and not self.start_reader(pad, there.node):
+                state = "failed"
             report.append({"id": pad, "name": there.name if there else "",
                            "battery": there.battery if there else None, "state": state})
         if not self.readers:
@@ -1445,21 +1445,33 @@ class Daemon:
 
     def start_reader(self, pad, node):
         """A reader for a pad, and a thread for its lines (read_mic). The
-        mute button is set to do nothing first."""
+        mute button is set to do nothing first. Whether it started: one that
+        cannot (no file for its stderr, no process) is failed, as one that
+        ended by itself, and tried again after MIC_RETRY s."""
         self.ignore_mute_button()
-        reader, errors = self.spawn_reader(node)
+        try:
+            reader, errors = self.spawn_reader(node)
+        except OSError as err:
+            log.warning("reader of %s could not start: %s", pad, err)
+            self.failed[pad] = self.now()
+            return False
         self.readers[pad] = (reader, errors)
         self.failed.pop(pad, None)
         threading.Thread(target=self.guarded, args=(self.read_mic, pad, reader),
                          daemon=True).start()
         log.info("reader of %s started on %s", pad, node)
+        return True
 
     def spawn_reader(self, node):
         """mic.py on a pad's node: its lines on a pipe, its stderr in an
         unnamed file, read once it has ended."""
         errors = tempfile.TemporaryFile()
-        reader = subprocess.Popen([sys.executable, str(MIC), node], stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=errors, env=self.env)
+        try:
+            reader = subprocess.Popen([sys.executable, str(MIC), node], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=errors, env=self.env)
+        except OSError:
+            errors.close()
+            raise
         return reader, errors
 
     def read_mic(self, pad, reader):

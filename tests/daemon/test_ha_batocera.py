@@ -661,14 +661,18 @@ class Readers:
     """Stands in for Daemon.spawn_reader and records the nodes. Each reader
     runs (pid 4242, poll None) until ended and says nothing: its stdout is a
     pipe nobody writes to. Hung up, or at the test's end, its read_mic
-    thread reads the end, says goodbye and closes it."""
+    thread reads the end, says goodbye and closes it. Set fail to what
+    starting one raises."""
 
     def __init__(self):
         self.nodes = []
         self.started = []  # (reader, its stderr file)
         self.feeds = {}    # reader -> the write end of its stdout
+        self.fail = None   # what starting one raises
 
     def __call__(self, node):
+        if self.fail:
+            raise self.fail
         out, feed = os.pipe()
         reader = mock.Mock(pid=4242, args=[sys.executable, str(hb.MIC), node],
                            stdout=os.fdopen(out, "rb", buffering=0))
@@ -836,6 +840,34 @@ class MicTest(MicCase):
         self.assertEqual(popen.call_args.kwargs, {"stdin": subprocess.DEVNULL,
                                                   "stdout": subprocess.PIPE, "stderr": errors,
                                                   "env": self.d.env})
+
+    def test_a_reader_that_cannot_be_spawned_leaves_no_file_open(self):
+        errors = mock.Mock()
+        with mock.patch.object(hb.tempfile, "TemporaryFile", return_value=errors), \
+                mock.patch.object(hb.subprocess, "Popen", side_effect=OSError(12, "Cannot allocate memory")):
+            with self.assertRaises(OSError):
+                hb.Daemon.spawn_reader(self.d, "/dev/hidraw2")
+        errors.close.assert_called_once()
+
+    def test_a_reader_that_cannot_start_is_failed_then_tried_again(self):
+        self.pad(2, GREY)
+        self.readers.fail = OSError(24, "Too many open files")
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.mic()
+        self.assertEqual(logs.output, [f"WARNING:ha-batocera:reader of {GREY} could not start: "
+                                       "[Errno 24] Too many open files"])
+        self.assertEqual(self.d.readers, {})
+        self.assertEqual(self.state_of(), "failed")
+        self.assertEqual(self.param.read_text(), "N\n")  # no reader: the button as it was
+        self.assertFalse(self.kept.exists())
+        with self.assertNoLogs(hb.log):
+            self.step(hb.MIC_SCAN)  # not again before MIC_RETRY
+        self.assertEqual(self.state_of(), "failed")
+        self.readers.fail = None
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_RETRY)
+        self.assertEqual(self.readers.nodes, [self.node(2)])
+        self.assertEqual(self.state_of(), "listening")
 
     def test_reports_the_pads_while_off(self):
         self.pad(2, GREY)
