@@ -129,12 +129,14 @@ def event(obj, opcode, *args):
 
 class FakeCompositor(threading.Thread):
     """One client on a Unix socket: its requests parsed with REQUESTS and kept as
-    (interface, request, arguments, time.monotonic()), the descriptors it passes in `fds`."""
+    (interface, request, arguments, time.monotonic()), ("client", "hung up", ()) when it closes the connection, the
+    descriptors it passes in `fds`. From the request named `mute` on, it answers nothing: connected but silent."""
 
-    def __init__(self, path, without=None, error=None):
+    def __init__(self, path, without=None, error=None, mute=None):
         super().__init__(daemon=True)
         self.globals = [g for g in GLOBALS if g[0] != without]
         self.error = error
+        self.mute, self.muted = mute, False
         self.objects = {1: "wl_display"}
         self.requests, self.fds, self.passed = [], [], []
         self.changed = threading.Condition()
@@ -166,6 +168,7 @@ class FakeCompositor(threading.Thread):
             while True:
                 data, fds, _, _ = socket.recv_fds(conn, 65536, 8)
                 if not data:
+                    self.record("client", "hung up", ())
                     return
                 self.passed += fds
                 inbox += data
@@ -216,6 +219,9 @@ class FakeCompositor(threading.Thread):
 
     def answer(self, conn, interface, request, args):
         """What the compositor says back; False when it hangs up."""
+        self.muted = self.muted or request == self.mute
+        if self.muted:
+            return True
         if (interface, request) == ("wl_display", "get_registry"):
             conn.sendall(b"".join(event(args[0], 0, name, iface, version)
                                   for name, (iface, version) in enumerate(self.globals, 1)))
@@ -238,6 +244,10 @@ def requests(fake):
 
 def drawn(reqs):
     return [r[:2] for r in reqs].count(("wl_surface", "commit")) == 2
+
+
+def hung_up(reqs):
+    return bool(reqs) and reqs[-1][:2] == ("client", "hung up")
 
 
 class OverlayTest(unittest.TestCase):
@@ -280,6 +290,7 @@ class OverlayTest(unittest.TestCase):
         p = self.start()
         self.say(p, "warn 1")
         self.assertEqual(self.ended(p, 5), (0, ""))
+        self.assertTrue(fake.wait(hung_up))
         self.assertEqual(requests(fake), [
             ("wl_display", "get_registry", (2,)),
             ("wl_display", "sync", (3,)),
@@ -303,16 +314,13 @@ class OverlayTest(unittest.TestCase):
             ("wl_surface", "attach", (11, 0, 0)),
             ("wl_surface", "damage_buffer", (0, 0, 640, 360)),
             ("wl_surface", "commit", ()),
-            ("zwlr_layer_surface_v1", "destroy", ()),
-            ("wl_surface", "destroy", ()),
-            ("wl_buffer", "destroy", ()),
-            ("wl_display", "sync", (12,)),
+            ("client", "hung up", ()),  # what was its own goes with it
         ])
         with mmap.mmap(fake.fds[0], 921600, prot=mmap.PROT_READ) as pixels:
             for (x, y), colour in PIXELS_640_BY_360.items():
                 self.assertEqual(px(pixels, 640, x, y), colour, (x, y))
         times = {r[:2]: r[3] for r in fake.requests}  # the last of each: the second commit
-        shown = times[("zwlr_layer_surface_v1", "destroy")] - times[("wl_surface", "commit")]
+        shown = times[("client", "hung up")] - times[("wl_surface", "commit")]
         self.assertTrue(1 <= shown <= 3, shown)
 
     def test_stdin_closed_clears_at_once(self):
@@ -322,8 +330,7 @@ class OverlayTest(unittest.TestCase):
         self.assertTrue(fake.wait(drawn))
         p.stdin.close()
         self.assertEqual(self.ended(p, 2), (0, ""))
-        self.assertEqual(requests(fake)[-4:-1], [("zwlr_layer_surface_v1", "destroy", ()),
-                                                 ("wl_surface", "destroy", ()), ("wl_buffer", "destroy", ())])
+        self.assertTrue(fake.wait(hung_up))
 
     def test_a_new_warn_starts_the_time_over(self):
         fake = self.compositor()
@@ -332,6 +339,32 @@ class OverlayTest(unittest.TestCase):
         self.assertTrue(fake.wait(drawn))
         self.say(p, "warn 1")
         self.assertEqual(self.ended(p, 3), (0, ""))
+
+    def silent(self, mute):
+        """A compositor silent from the request `mute` on gets the warn's own seconds, then it is an error."""
+        fake = self.compositor(mute=mute)
+        p = self.start()
+        t = time.monotonic()
+        self.say(p, "warn 1")
+        status, err = self.ended(p, 3)
+        self.assertTrue(1 <= time.monotonic() - t < 3)
+        self.assertEqual((status, err), (1, "overlay: the compositor did not show the triangle in 1 s\n"))
+        self.assertTrue(fake.wait(hung_up))
+
+    def test_a_compositor_that_never_answers(self):
+        self.silent("get_registry")
+
+    def test_a_compositor_that_never_configures(self):
+        self.silent("commit")
+
+    def test_stdin_closed_while_the_compositor_is_silent(self):
+        fake = self.compositor(mute="commit")
+        p = self.start()
+        self.say(p, "warn 60")
+        self.assertTrue(fake.wait(lambda reqs: ("wl_surface", "commit") in [r[:2] for r in reqs]))
+        p.stdin.close()
+        self.assertEqual(self.ended(p, 2), (0, ""))
+        self.assertTrue(fake.wait(hung_up))
 
     def test_no_compositor_is_an_error_not_a_traceback(self):
         p = self.start()

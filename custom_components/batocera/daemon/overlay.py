@@ -3,9 +3,11 @@
 
     overlay.py    reads stdin. A line "warn <seconds>" shows the triangle for that long (the first one from the
                   moment it is on the screen, a later one from its own line); the compositor is reached at the first
-                  one. Ends with status 0 when the time is over, at EOF on stdin or when the compositor closes the
-                  surface; with status 1 and one line "overlay: <why>" on stderr when it cannot draw. Any other line
-                  is said in one line on stderr.
+                  one, and has that warn's seconds to let it show the triangle. Ends with status 0 when the time is
+                  over, at EOF on stdin or when the compositor closes the surface; with status 1 and one line
+                  "overlay: <why>" on stderr when it cannot draw, the compositor's silence included. Any other line
+                  is said in one line on stderr. Nothing waits on the compositor but the select on stdin and its
+                  socket.
 
 A wlr-layer-shell surface on the overlay layer, its input region empty, drawn by hand into a shm buffer and spoken
 over the Wayland wire with the standard library alone. Environment: WAYLAND_DISPLAY, XDG_RUNTIME_DIR.
@@ -97,8 +99,8 @@ def draw_warning(buf, width, height):
 
 
 class Overlay:
-    """The triangle on one compositor: `show()` puts it on the screen, `pump()` takes what the compositor says
-    while it is there, `leave()` takes it away."""
+    """The triangle on one compositor: `start()` asks for it, `pump()` takes what the compositor says, which puts it
+    on the screen (`shown`: when) or takes it away (`closed`); `leave()` hangs up."""
 
     def __init__(self, path):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -110,10 +112,9 @@ class Overlay:
         self.last_id = DISPLAY
         self.inbox = b""
         self.hung_up = False
-        self.registry = self.surface = self.layer = self.buffer = None
+        self.registry = self.listed = self.shm = self.surface = self.layer = None
         self.globals = {}  # interface -> (name, version)
-        self.callbacks, self.done = set(), set()  # the wl_callbacks asked for, and those that said done
-        self.size = None  # of the first configure
+        self.shown = None  # time.monotonic() of the commit that shows it
         self.closed = False
 
     def new(self):
@@ -157,21 +158,17 @@ class Overlay:
             name = struct.unpack_from("=I", payload)[0]
             interface, at = text(payload, 4)
             self.globals[interface] = (name, struct.unpack_from("=I", payload, at)[0])
+        elif obj == self.listed and opcode == 0:  # done: every global is said
+            self.ask_surface()
         elif obj == self.layer and opcode == 0:  # configure(serial, width, height)
             serial, width, height = struct.unpack_from("=III", payload)
             self.send(self.layer, 6, uints(serial))  # ack_configure
-            self.size = self.size or (width, height)
+            if self.shown is None:
+                self.draw(width, height)
         elif obj == self.layer and opcode == 1:  # closed
+            if self.shown is None:
+                raise Failure("the compositor closed the surface before showing it")
             self.closed = True
-        elif obj in self.callbacks and opcode == 0:  # done
-            self.done.add(obj)
-
-    def roundtrip(self):
-        callback = self.new()
-        self.callbacks.add(callback)
-        self.send(DISPLAY, 0, uints(callback))  # sync
-        while callback not in self.done:
-            self.pump()
 
     def bind(self, interface):
         if interface not in self.globals:
@@ -183,11 +180,14 @@ class Overlay:
         self.send(self.registry, 0, uints(name) + string(interface) + uints(BIND[interface], obj))
         return obj
 
-    def show(self):
+    def start(self):
         self.registry = self.new()
         self.send(DISPLAY, 1, uints(self.registry))  # get_registry
-        self.roundtrip()
-        compositor, shm, shell = (self.bind(interface) for interface in BIND)
+        self.listed = self.new()
+        self.send(DISPLAY, 0, uints(self.listed))  # sync: done comes after the globals
+
+    def ask_surface(self):
+        compositor, self.shm, shell = (self.bind(interface) for interface in BIND)
         self.surface, region = self.new(), self.new()
         self.send(compositor, 0, uints(self.surface))  # create_surface
         self.send(compositor, 1, uints(region))  # create_region
@@ -199,12 +199,9 @@ class Overlay:
         self.send(self.layer, 0, uints(0, 0))  # set_size: the compositor's
         self.send(self.layer, 2, ints(-1))  # set_exclusive_zone: over panels too
         self.send(self.layer, 4, uints(0))  # set_keyboard_interactivity: none
-        self.send(self.surface, 6)  # commit
-        while not (self.size or self.closed):
-            self.pump()
-        if self.closed:
-            raise Failure("the compositor closed the surface before showing it")
-        width, height = self.size
+        self.send(self.surface, 6)  # commit: the compositor configures the surface
+
+    def draw(self, width, height):
         if not (width and height):
             raise Failure(f"the compositor gave the surface {width}x{height}")
         size = width * height * 4
@@ -214,21 +211,20 @@ class Overlay:
             with mmap.mmap(fd, size) as pixels:
                 draw_warning(pixels, width, height)
             pool = self.new()
-            self.send(shm, 0, uints(pool) + ints(size), fds=[fd])  # create_pool
+            self.send(self.shm, 0, uints(pool) + ints(size), fds=[fd])  # create_pool
         finally:
             os.close(fd)
-        self.buffer = self.new()
-        self.send(pool, 0, uints(self.buffer) + ints(0, width, height, width * 4) + uints(ARGB8888))
+        buffer = self.new()
+        self.send(pool, 0, uints(buffer) + ints(0, width, height, width * 4) + uints(ARGB8888))
         self.send(pool, 1)  # destroy: the buffer keeps the memory
-        self.send(self.surface, 1, uints(self.buffer) + ints(0, 0))  # attach
+        self.send(self.surface, 1, uints(buffer) + ints(0, 0))  # attach
         self.send(self.surface, 9, ints(0, 0, width, height))  # damage_buffer
         self.send(self.surface, 6)  # commit
+        self.shown = time.monotonic()
 
     def leave(self):
-        self.send(self.layer, 7)  # destroy
-        self.send(self.surface, 0)  # destroy
-        self.send(self.buffer, 0)  # destroy
-        self.roundtrip()
+        """Hang up: the compositor destroys what was ours, the triangle with it. Nothing to wait for."""
+        self.sock.close()
 
 
 def seconds(line):
@@ -243,13 +239,20 @@ def seconds(line):
     return value if 0 < value < math.inf else None
 
 
+def ends(asked, shown):
+    """When the triangle goes, for the last warn, asked = (its time.monotonic(), its seconds): that long after the
+    commit that shows it, or after a later line. Not shown by then, the compositor had the warn's whole time."""
+    at, warn = asked
+    return (at if shown is None else max(at, shown)) + warn
+
+
 def run():
     stdin = sys.stdin.fileno()
-    overlay = end = None
+    overlay = asked = None
     pending = b""
     while True:
-        ready = select.select([stdin] + ([overlay.sock] if overlay else []), [], [],
-                              None if end is None else max(0.0, end - time.monotonic()))[0]
+        timeout = None if asked is None else max(0.0, ends(asked, overlay.shown) - time.monotonic())
+        ready = select.select([stdin] + ([overlay.sock] if overlay else []), [], [], timeout)[0]
         if overlay and overlay.sock in ready:
             overlay.pump()
             if overlay.closed:
@@ -265,11 +268,13 @@ def run():
                     continue
                 if overlay is None:
                     overlay = Overlay(socket_path(os.environ))
-                    overlay.show()
-                end = time.monotonic() + warn  # after show(): the time on the screen
+                    overlay.start()
+                asked = (time.monotonic(), warn)
             if not data:
                 break
-        if end is not None and time.monotonic() >= end:
+        if asked and time.monotonic() >= ends(asked, overlay.shown):
+            if overlay.shown is None:
+                raise Failure(f"the compositor did not show the triangle in {asked[1]:g} s")
             break
     if overlay:
         overlay.leave()
