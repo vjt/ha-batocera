@@ -627,6 +627,7 @@ class SayTest(unittest.TestCase):
 GREY, OTHER = "0c:27:56:26:bd:cb", "d4:2f:4b:a5:47:d6"
 BLUETOOTH = "0005:0000054C:00000CE6"  # a DualSense's HID_ID, as joker's uevent has it
 MIC = '{"pads":["0c:27:56:26:bd:cb"],"threshold":-25,"need":8,"window":12}'  # «Shared protocol»
+OFF = b"".join(hb.mic.mic_report(seq, 0x02) for seq in range(3))  # the microphone off, three times
 
 
 def pad_tree(hidraw, n, mac, battery=95, hid_id=BLUETOOTH):
@@ -663,7 +664,8 @@ class Readers:
 
     def __call__(self, node):
         out, feed = os.pipe()
-        reader = mock.Mock(pid=4242, stdout=os.fdopen(out, "rb", buffering=0))
+        reader = mock.Mock(pid=4242, args=[sys.executable, str(hb.MIC), node],
+                           stdout=os.fdopen(out, "rb", buffering=0))
         reader.poll.return_value = None
         reader.wait.return_value = 0
         errors = io.BytesIO()
@@ -681,22 +683,29 @@ class Readers:
 
 
 class MicCase(TempDirTest):
-    """A daemon over fake pads (hidraw), processes (proc) and the mute
-    button's parameter, its readers faked. No tests of its own: those that
-    need it derive from it."""
+    """A daemon over fake pads (hidraw, and their nodes under dev),
+    processes (proc) and the mute button's parameter, its readers faked. No
+    tests of its own: those that need it derive from it."""
 
     def setUp(self):
         super().setUp()
-        self.hidraw, self.proc, self.param = self.tmp / "hidraw", self.tmp / "proc", self.tmp / "param"
-        self.hidraw.mkdir()
-        self.proc.mkdir()
+        self.hidraw, self.dev, self.proc = self.tmp / "hidraw", self.tmp / "dev", self.tmp / "proc"
+        for tree in (self.hidraw, self.dev, self.proc):
+            tree.mkdir()
+        self.param = self.tmp / "param"
         self.param.write_text("N\n")
         self.run = Recorder()
         self.clock = Clock()
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock, hidraw=self.hidraw,
-                           mute_param=self.param, proc=self.proc)
+        self.d = self.daemon()
         self.readers = self.d.spawn_reader = Readers()
         self.addCleanup(self.readers.close)
+
+    def daemon(self):
+        return hb.Daemon("batocera/test", {}, run=self.run, now=self.clock, hidraw=self.hidraw,
+                         mute_param=self.param, proc=self.proc, dev=self.dev)
+
+    def node(self, n):
+        return str(self.dev / f"hidraw{n}")
 
     def pad(self, n, mac, battery=95, hid_id=BLUETOOTH):
         pad_tree(self.hidraw, n, mac, battery, hid_id)
@@ -808,14 +817,15 @@ class MicTest(MicCase):
         self.pad(2, GREY)
         with self.assertLogs(hb.log, "INFO") as logs:
             self.mic()
-        self.assertEqual(logs.output, [f"INFO:ha-batocera:reader of {GREY} started on /dev/hidraw2"])
-        self.assertEqual(self.readers.nodes, ["/dev/hidraw2"])
+        self.assertEqual(logs.output,
+                         [f"INFO:ha-batocera:reader of {GREY} started on {self.node(2)}"])
+        self.assertEqual(self.readers.nodes, [self.node(2)])
         self.assertEqual(self.state_of(), "listening")
         self.assertEqual(self.param.read_text(), "Y")  # the mute button does nothing
         self.assertEqual(self.d.timers["mic"][0], self.clock.t + hb.MIC_SCAN)
         with self.assertNoLogs(hb.log):
             self.mic()
-        self.assertEqual(self.readers.nodes, ["/dev/hidraw2"])
+        self.assertEqual(self.readers.nodes, [self.node(2)])
 
     def test_off_ends_the_readers_and_restores_the_button(self):
         reader = self.listen()
@@ -828,12 +838,27 @@ class MicTest(MicCase):
 
     def test_a_reader_that_does_not_end_is_killed(self):
         reader = self.listen()
+        node = Path(self.node(2))
+        node.touch()
         reader.wait.side_effect = [subprocess.TimeoutExpired("mic.py", hb.READER_GRACE), -9]
         with self.assertLogs(hb.log, "INFO"):
             self.d.on_mqtt("batocera/test/mic (null)")
         self.assertEqual(reader.wait.call_args_list[0], mock.call(timeout=hb.READER_GRACE))
         reader.kill.assert_called_once()
         self.assertEqual(self.d.readers, {})
+        self.assertEqual(node.read_bytes(), OFF)  # killed, it could not: the daemon did
+
+    def test_a_stock_driver_gets_no_off_report(self):
+        reader = self.listen()
+        node = Path(self.node(2))
+        node.touch()
+        self.param.unlink()  # the patched driver gone
+        reader.wait.side_effect = [subprocess.TimeoutExpired("mic.py", hb.READER_GRACE), -9]
+        with self.assertLogs(hb.log, "INFO"):
+            self.step(hb.MIC_SCAN)
+        reader.kill.assert_called_once()
+        self.assertEqual(self.state_of(), "off")
+        self.assertEqual(node.read_bytes(), b"")
 
     def test_stock_driver_sends_nothing(self):
         self.param.unlink()
@@ -850,6 +875,7 @@ class MicTest(MicCase):
 
     def test_a_pad_that_goes_and_comes_back_on_another_node(self):
         reader = self.listen()
+        Path(self.node(2)).touch()  # a node that is no longer the pad's: nothing goes to it
         shutil.rmtree(self.hidraw / "hidraw2")
         reader.wait.return_value = 1
         self.readers.started[0][1].write(b"mic: the pad is gone\n")
@@ -860,22 +886,23 @@ class MicTest(MicCase):
             goodbye[0](goodbye[1])
         self.assertEqual(self.state()["pads"], [
             {"id": GREY, "name": "", "battery": None, "state": "absent"}])
+        self.assertEqual(Path(self.node(2)).read_bytes(), b"")
         self.assertEqual(self.param.read_text(), "N\n")
         for _ in range(3):
             self.step(hb.MIC_SCAN)
-        self.assertEqual(self.readers.nodes, ["/dev/hidraw2"])
+        self.assertEqual(self.readers.nodes, [self.node(2)])
         self.pad(5, GREY)
         with self.assertLogs(hb.log, "INFO"):
             self.step(hb.MIC_SCAN)
-        self.assertEqual(self.readers.nodes, ["/dev/hidraw2", "/dev/hidraw5"])
+        self.assertEqual(self.readers.nodes, [self.node(2), self.node(5)])
         self.assertEqual(self.state_of(), "listening")
 
     def test_another_reader_of_the_hidraw_ends_ours(self):
         first = self.listen()
-        self.holder(4242, "/dev/hidraw2")  # its own reader
+        self.holder(4242, self.node(2))  # its own reader
         self.step(hb.MIC_SCAN)
         self.assertEqual(self.state_of(), "listening")
-        self.holder(900, "/dev/hidraw2")
+        self.holder(900, self.node(2))
         with self.assertLogs(hb.log, "INFO") as logs:
             self.step(hb.MIC_SCAN)
         self.assertEqual(logs.output, [f"INFO:ha-batocera:reader of {GREY} ended (busy): rc 0"])
@@ -893,7 +920,7 @@ class MicTest(MicCase):
 
     def test_a_pad_held_open_starts_no_reader(self):
         self.pad(2, GREY)
-        self.holder(900, "/dev/hidraw2")
+        self.holder(900, self.node(2))
         self.mic()
         self.assertEqual(self.readers.nodes, [])
         self.assertEqual(self.state_of(), "busy")
@@ -903,22 +930,25 @@ class MicTest(MicCase):
             self.d.start(os.getpid(), "megadrive", "libretro", "", "/x/Bare.zip")
         self.assertEqual(self.mic_states(), [])  # the microphone off: nothing looked at
         self.listen()
-        self.holder(900, "/dev/hidraw2")
+        self.holder(900, self.node(2))
         with self.assertLogs(hb.log, "INFO"):
             self.d.start(os.getpid(), "megadrive", "libretro", "", "/x/Bare.zip")
         self.assertEqual(self.state_of(), "busy")
 
     def test_a_reader_that_dies_is_failed_then_tried_again(self):
         self.listen()
+        node = Path(self.node(2))
+        node.touch()
         reader, errors = self.readers.started[0]
         reader.wait.return_value = 1
         errors.write(b"mic: [Errno 19] No such device\n")
         with self.assertLogs(hb.log, "WARNING") as logs:
             self.d.mic_gone((GREY, reader))
         self.assertIn("rc 1 mic: [Errno 19] No such device", logs.output[0])
+        self.assertEqual(node.read_bytes(), OFF)  # what it may not have sent, sent again
         self.assertEqual(self.state_of(), "failed")
         self.step(hb.MIC_SCAN)
-        self.assertEqual(self.readers.nodes, ["/dev/hidraw2"])
+        self.assertEqual(self.readers.nodes, [self.node(2)])
         with self.assertLogs(hb.log, "INFO"):
             self.step(hb.MIC_RETRY)
         self.assertEqual(len(self.readers.nodes), 2)
@@ -926,7 +956,7 @@ class MicTest(MicCase):
 
     def test_an_ended_reader_s_goodbye_does_not_end_its_successor(self):
         first = self.listen()
-        self.holder(900, "/dev/hidraw2")
+        self.holder(900, self.node(2))
         with self.assertLogs(hb.log, "INFO"):
             self.step(hb.MIC_SCAN)
         shutil.rmtree(self.proc / "900")

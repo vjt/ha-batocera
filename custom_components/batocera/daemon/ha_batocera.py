@@ -40,6 +40,8 @@ from stat import S_ISREG
 from typing import NamedTuple
 from urllib.parse import quote
 
+import mic  # the pads' reader, beside this file: the daemon sends its off report too
+
 HOME = Path(os.environ.get("HA_BATOCERA_HOME", "/userdata/system/ha-batocera"))
 FIFO = Path(os.environ.get("HA_BATOCERA_FIFO", "/var/run/ha-batocera.fifo"))
 ROMS = Path("/userdata/roms")
@@ -121,6 +123,7 @@ MAC = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 MIC = Path(__file__).with_name("mic.py")
 OVERLAY = Path(__file__).with_name("overlay.py")
 HIDRAW = Path("/sys/class/hidraw")
+DEV = Path("/dev")
 PROC = Path("/proc")
 # Where hid_playstation has it, the pads' driver ignores the microphone's
 # reports: the proof that turning a microphone on feeds no phantom input.
@@ -954,9 +957,9 @@ class Pad(NamedTuple):
     battery: "int | None"  # percent
 
 
-def pads(hidraw=HIDRAW):
+def pads(hidraw=HIDRAW, dev=DEV):
     """The DualSense pads on Bluetooth the kernel shows, by id: their
-    Bluetooth address, lower case."""
+    Bluetooth address, lower case. Their nodes are under dev."""
     found = {}
     for entry in hidraw.glob("hidraw*"):
         device = entry / "device"
@@ -970,13 +973,13 @@ def pads(hidraw=HIDRAW):
                 battery = int(capacity.read_text())
             except (OSError, ValueError):
                 pass
-        found[pad] = Pad(f"/dev/{entry.name}", uevent.get("HID_NAME", ""), battery)
+        found[pad] = Pad(str(dev / entry.name), uevent.get("HID_NAME", ""), battery)
     return found
 
 
-def hidraw_holders(proc=PROC):
-    """hidraw node -> the pids that hold it open, in one pass over every
-    process's descriptors."""
+def hidraw_holders(proc=PROC, dev=DEV):
+    """hidraw node (under dev) -> the pids that hold it open, in one pass
+    over every process's descriptors."""
     holders = {}
     for entry in proc.iterdir():
         if not entry.name.isdigit():
@@ -990,7 +993,7 @@ def hidraw_holders(proc=PROC):
                 node = os.readlink(fd)
             except OSError:
                 continue
-            if node.startswith("/dev/hidraw"):
+            if node.startswith(f"{dev}/hidraw"):
                 holders.setdefault(node, set()).add(int(entry.name))
     return holders
 
@@ -1036,7 +1039,7 @@ class Daemon:
     def __init__(self, base, env, run=subprocess.run, now=time.time, es=None,
                  settings=es_settings, hotkeys=HOTKEYS, screen_every=SCREEN_EVERY,
                  es_alive=es_alive, shutdown_flag=SHUTDOWN_FLAG, wake_on_lan=False,
-                 rom_root=ROMS, hidraw=HIDRAW, mute_param=MUTE_PARAM, proc=PROC):
+                 rom_root=ROMS, hidraw=HIDRAW, mute_param=MUTE_PARAM, proc=PROC, dev=DEV):
         self.base = base
         self.env = env
         self.run = run
@@ -1052,6 +1055,7 @@ class Daemon:
         self.hidraw = hidraw  # where the kernel shows the pads
         self.mute_param = mute_param  # the driver's switch for the mute button
         self.proc = proc      # where the processes holding a pad open are found
+        self.dev = dev        # where the pads' nodes are
         self.shutting_down = None  # the shutdown in progress: {rid, until}
         self.network_sent = None  # the network report on the broker
         self.wol_tried = False  # Wake-on-LAN armed once per run, if it was off
@@ -1315,8 +1319,9 @@ class Daemon:
             log.warning("mic: no %s: the pads' driver may take their microphone for input, "
                         "none listens", self.mute_param)
             self.driver_warned = True
-        found = pads(self.hidraw)
-        holders = hidraw_holders(self.proc) if driver == "ok" and named & found.keys() else {}
+        found = pads(self.hidraw, self.dev)
+        holders = (hidraw_holders(self.proc, self.dev) if driver == "ok" and named & found.keys()
+                   else {})
         report = []
         for pad in sorted(named | found.keys()):
             there, reader = found.get(pad), self.readers.get(pad)
@@ -1427,6 +1432,7 @@ class Daemon:
             return
         _, errors = self.drop_reader(pad)
         log.warning("reader of %s ended: %s", pad, exit_text(reader.wait(), errors))
+        self.turn_off_mic(pad, reader.args[-1])
         self.failed[pad] = self.now()
         self.mic_scan()
 
@@ -1440,7 +1446,28 @@ class Daemon:
         except subprocess.TimeoutExpired:
             reader.kill()
             rc = reader.wait()
+            self.turn_off_mic(pad, reader.args[-1])
         log.info("reader of %s ended (%s): %s", pad, why, exit_text(rc, errors))
+
+    def turn_off_mic(self, pad, node):
+        """For a reader that ended without turning its microphone off
+        (killed, or dead): the off report from here, as mic.py sends it.
+        Some pads stream for seconds after the last enable, and a process
+        holding the node would take that audio for input. Only while the
+        driver is proven, and only to the pad's own node: a node gone, or
+        another device's now, gets nothing."""
+        there = pads(self.hidraw, self.dev).get(pad)
+        if mic_driver(self.mute_param) != "ok" or there is None or there.node != node:
+            return
+        try:
+            fd = os.open(node, os.O_WRONLY)
+        except OSError as err:
+            log.debug("turning the microphone of %s off: %s", pad, err)
+            return
+        try:
+            mic.turn_off(fd, 0)
+        finally:
+            os.close(fd)
 
     def mic_end(self):
         """The daemon leaving: every reader ended, the mute button's
