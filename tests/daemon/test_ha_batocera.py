@@ -3079,9 +3079,20 @@ class ServeTest(TempDirTest):
         self.fake.media["/systems/megadrive/games/a0/media/thumbnail"] = b"PNG"
         self.run = FfmpegRecorder()
         self.clock = Clock()
+        # The pads, the processes and the driver's parameter faked as in
+        # MicCase, the parameter not there until a test writes it; no game
+        # running: serve() never looks at the host's.
+        self.hidraw, self.proc, self.dev = self.tmp / "hidraw", self.tmp / "proc", self.tmp / "dev"
+        for tree in (self.hidraw, self.proc, self.dev):
+            tree.mkdir()
+        self.param = self.tmp / "param"
+        launcher = mock.patch.object(hb, "running_launcher", return_value=None)
+        launcher.start()
+        self.addCleanup(launcher.stop)
         self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
                            es=hb.EsApi(self.fake.url), settings=dict, screen_every=0,
-                           mute_kept=self.tmp / "mute")
+                           hidraw=self.hidraw, mute_param=self.param, mute_kept=self.tmp / "mute",
+                           proc=self.proc, dev=self.dev)
         with self.assertLogs(hb.log, "INFO"):
             self.d.refresh_catalog()
         self.subs = []
@@ -3228,13 +3239,8 @@ class ServeTest(TempDirTest):
         self.assertIn("bad hook line: 'garbage'", logs.output[0])
 
     def test_reader_lines_reach_the_loop(self):
-        hidraw, proc, dev = self.tmp / "hidraw", self.tmp / "proc", self.tmp / "dev"
-        for tree in (hidraw, proc, dev):
-            tree.mkdir()
-        pad_tree(hidraw, 2, GREY)
-        param = self.tmp / "param"
-        param.write_text("N\n")
-        self.d.hidraw, self.d.proc, self.d.dev, self.d.mute_param = hidraw, proc, dev, param
+        pad_tree(self.hidraw, 2, GREY)
+        self.param.write_text("N\n")
         readers = self.d.spawn_reader = Readers()
         self.addCleanup(readers.close)
         self.d.spawn_overlay = Overlays()  # never the real one, on the TV
