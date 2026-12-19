@@ -131,12 +131,14 @@ class FakeCompositor(threading.Thread):
     """One client on a Unix socket: its requests parsed with REQUESTS and kept as
     (interface, request, arguments, time.monotonic()), ("client", "hung up", ()) when it closes the connection, the
     descriptors it passes in `fds`; `configured`, the time.monotonic() before it sent the surface's configure. From
-    the request named `mute` on, it answers nothing: connected but silent."""
+    the request named `mute` on, it answers nothing: connected but silent. At the request named `hang_up`, it closes
+    the layer surface and hangs up."""
 
-    def __init__(self, path, without=None, error=None, mute=None):
+    def __init__(self, path, without=None, error=None, mute=None, hang_up=None):
         super().__init__(daemon=True)
         self.globals = [g for g in GLOBALS if g[0] != without]
         self.error = error
+        self.hang_up = hang_up
         self.mute, self.muted = mute, False
         self.objects = {1: "wl_display"}
         self.requests, self.fds, self.passed = [], [], []
@@ -223,6 +225,9 @@ class FakeCompositor(threading.Thread):
         self.muted = self.muted or request == self.mute
         if self.muted:
             return True
+        if request == self.hang_up:
+            conn.sendall(event(self.layer, 1))  # closed
+            return False
         if (interface, request) == ("wl_display", "get_registry"):
             conn.sendall(b"".join(event(args[0], 0, name, iface, version)
                                   for name, (iface, version) in enumerate(self.globals, 1)))
@@ -421,6 +426,26 @@ class OverlayTest(unittest.TestCase):
         client.leave()
         reader.join(5)
         self.assertEqual(got, [request * 10000])
+
+    def test_a_hang_up_before_the_commit_shows_nothing(self):
+        self.compositor(hang_up="damage_buffer")  # the surface closed, then gone, before the commit
+        env = {**os.environ, "XDG_RUNTIME_DIR": self.dir, "WAYLAND_DISPLAY": "wayland-0"}
+        # overlay.py as it is, but the commit waits until the compositor has hung up: it is the send that fails.
+        script = ("import select, sys; sys.path.insert(0, sys.argv[1]); import overlay; "
+                  "send = overlay.Overlay.send\n"
+                  "def late(self, obj, opcode, payload=b'', fds=()):\n"
+                  "    if self.drawn and (obj, opcode) == (self.surface, 6):\n"
+                  "        gone = select.poll(); gone.register(self.sock, select.POLLRDHUP); gone.poll(5000)\n"
+                  "    send(self, obj, opcode, payload, fds)\n"
+                  "overlay.Overlay.send = late\n"
+                  "sys.exit(overlay.main())")
+        p = subprocess.Popen([sys.executable, "-c", script, str(DAEMON)], env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(p.stdin.close)
+        self.addCleanup(p.wait)
+        self.say(p, "warn 60")
+        self.assertEqual(self.ended(p, 5), (1, "overlay: the compositor closed the surface before showing it\n"))
 
     def test_no_layer_shell_is_an_error(self):
         self.compositor(without="zwlr_layer_shell_v1")

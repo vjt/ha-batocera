@@ -140,7 +140,8 @@ class Overlay:
 
     def flush(self):
         """As much of the outbox as the socket takes, never waiting; a request's descriptors go with its first
-        byte. The outbox empty after the drawing's commit: the triangle is shown."""
+        byte. The outbox sent to the last byte after the drawing's commit: the triangle is shown. Emptied by a
+        hang-up, it is not."""
         while self.outbox and not self.hung_up:
             data, fds = self.outbox[0]
             try:
@@ -157,7 +158,7 @@ class Overlay:
                 self.outbox[0] = [data[sent:], []]
             else:
                 self.outbox.pop(0)
-        if self.drawn and not self.outbox and self.shown is None:
+        if self.drawn and not self.outbox and self.shown is None and not self.hung_up:
             self.shown = time.monotonic()
 
     def drop(self):
