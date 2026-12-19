@@ -484,6 +484,9 @@ async def test_what_is_no_yell_is_dropped(hass, mqtt_mock, setup, caplog):
         {**good, "levels": [-15.0] * 61},
         {**good, "levels": ["x"]},
         {**good, "pad": 3},
+        {**good, "pad": "the grey one"},
+        {**good, "levels": [float("nan")]},
+        {**good, "threshold": float("inf")},
         {**good, "threshold": "low"},
     ):
         fire(hass, "yell", bad if isinstance(bad, str) else json.dumps(bad))

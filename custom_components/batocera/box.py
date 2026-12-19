@@ -121,7 +121,10 @@ YELL_LEVELS_MAX = 60
 
 
 def _number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """A JSON number, NaN and the infinities left out (Python's json reads them)."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
 
 
 def _yell(text: str) -> dict[str, Any] | None:
@@ -141,7 +144,7 @@ def _yell(text: str) -> dict[str, Any] | None:
     if when is None or when.tzinfo is None:
         return None
     if (
-        not isinstance(pad, str)
+        not (pad := mac_address(pad))
         or not isinstance(levels, list)
         or len(levels) > YELL_LEVELS_MAX
         or not all(level is None or _number(level) for level in levels)
