@@ -899,6 +899,15 @@ def lines(pipe):
             yield line.decode(errors="replace")
 
 
+def exit_text(rc, errors):
+    """How a child ended, for the log: "rc <status> <what its stderr file
+    holds>". The file is closed."""
+    errors.seek(0)
+    text = errors.read().decode(errors="replace").strip()
+    errors.close()
+    return f"rc {rc} {text}".rstrip()
+
+
 def descendants(pid):
     """All descendants of pid, deepest last."""
     children = {}
@@ -1152,13 +1161,11 @@ class Daemon:
         """Once the sentence's player is done: a failed one says why."""
         if not self.saying or (rc := self.saying[0].poll()) is None:
             return
-        errors = self.saying[1]
+        _, errors = self.saying
         self.saying = None
-        errors.seek(0)
-        text = errors.read().decode(errors="replace").strip()
-        errors.close()
+        ended = exit_text(rc, errors)
         if rc:
-            log.warning("say: ffmpeg: rc %d %s", rc, text)
+            log.warning("say: ffmpeg: %s", ended)
 
     # --- requests -----------------------------------------------------------
 
