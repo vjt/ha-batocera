@@ -325,6 +325,19 @@ async def test_a_yell_seen_twice_counts_once(hass, mqtt_mock, setup):
 
 
 @pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_a_yell_out_of_order_counts(hass, mqtt_mock, setup):
+    await listening(hass, setup)
+    await yell(hass, "2026-03-02T18:00:10+00:00")
+    await yell(hass, "2026-03-02T18:00:05+00:00")  # the box's clock was corrected
+    assert count(hass) == 2
+    await yell(hass, "2026-03-02T18:00:10+00:00", pad=GREY)  # not the last one any more
+    assert count(hass) == 3
+    await yell(hass, "2026-03-02T18:00:20+00:00", pad=GREY)
+    await yell(hass, "2026-03-02T18:00:19+00:00", pad=OTHER)  # another pad, earlier
+    assert count(hass) == 5
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
 async def test_with_the_toggle_off_a_yell_is_nothing(hass, mqtt_mock, setup):
     events = async_capture_events(hass, "batocera_yell")
     await said(hass, grey="off")
@@ -413,12 +426,18 @@ async def test_the_count_survives_a_restart(hass, mqtt_mock, entry, hass_storage
             "played": 0.0,
             "yell_count": 3,
             "yell_last": "2026-03-02T17:00:00+00:00",
+            "yell_pad": GREY,
         },
     }
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert count(hass) == expected
     assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T17:00:00+00:00"
+    await said(hass, grey="off")
+    hass.config_entries.async_update_entry(entry, options={"mic_pads": [GREY]})
+    await call(hass, "switch", "turn_on", SWITCH)
+    await yell(hass, "2026-03-02T17:00:00+00:00")  # delivered again after the restart
+    assert count(hass) == expected
 
 
 @pytest.mark.usefixtures("entity_registry_enabled_by_default")
@@ -429,6 +448,7 @@ async def test_the_count_is_saved(hass, mqtt_mock, setup, hass_storage, freezer)
     data = hass_storage[f"batocera.{setup.entry_id}"]["data"]
     assert data["yell_count"] == 1
     assert data["yell_last"] == "2026-03-02T18:00:05+00:00"
+    assert data["yell_pad"] == GREY
 
 
 @pytest.mark.usefixtures("entity_registry_enabled_by_default")

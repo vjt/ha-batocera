@@ -470,6 +470,7 @@ class Box:
         # The yells heard today, and the time of the last one heard.
         self.yell_count = 0
         self.yell_last: datetime | None = None
+        self.yell_pad: str | None = None
         self._mic_sent = ""
         self._stop_sent: datetime | None = None
         self._warned: datetime | None = None
@@ -489,6 +490,7 @@ class Box:
             self.yell_count = data.get("yell_count", 0)  # older stores have none
             if data.get("yell_last"):
                 self.yell_last = dt_util.parse_datetime(data["yell_last"])
+            self.yell_pad = data.get("yell_pad")
             for key in ("play_block", "play_break", "warn_before"):
                 setattr(self, key, data.get(key, getattr(self, key)))  # older stores have none
             if data.get("warned"):
@@ -647,16 +649,17 @@ class Box:
 
     def _on_yell(self, text: str) -> None:
         """A yell the box heard: counted and fired as an event, while the
-        microphone is on. A malformed one, one seen again (not after the last)
-        and one heard with the microphone off are dropped."""
+        microphone is on. A malformed one, one delivered again (the same time
+        and pad as the last counted) and one heard with the microphone off are
+        dropped."""
         if not self.mic_on or (yell := _yell(text)) is None:
             return
         at = yell["at"]
-        if self.yell_last is not None and at <= self.yell_last:
+        if (at, yell["pad"]) == (self.yell_last, self.yell_pad):
             return
         self._roll_day()
         self.yell_count += 1
-        self.yell_last = at
+        self.yell_last, self.yell_pad = at, yell["pad"]
         self._save()
         self.hass.bus.async_fire(
             EVENT_YELL,
@@ -896,8 +899,8 @@ class Box:
         return self.yell_count if self.day == dt_util.now().date() else 0
 
     def reset_yells(self) -> None:
-        """Today's yells from zero; the last one stays, so one seen again is
-        not counted."""
+        """Today's yells from zero; the last one stays, so one delivered again
+        is not counted."""
         self._roll_day()
         self.yell_count = 0
         self._save()
@@ -1188,6 +1191,7 @@ class Box:
             "yell_threshold": self.yell_threshold,
             "yell_count": self.yell_count,
             "yell_last": self.yell_last.isoformat() if self.yell_last else None,
+            "yell_pad": self.yell_pad,
             "play_block": self.play_block,
             "play_break": self.play_break,
             "warn_before": self.warn_before,
