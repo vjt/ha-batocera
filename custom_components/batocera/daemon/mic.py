@@ -3,7 +3,8 @@
 
     mic.py /dev/hidrawN   turns the pad's microphone on (output report 0x32), decodes the Opus frames inside input
                           report 0x31 with libopus and prints, once a second,
-                          "<rms dBFS> <peak dBFS> <frames> <lost> <muted>" (muted: 0, 1 or ? when not yet heard).
+                          "<rms dBFS> <peak dBFS> <frames> <lost> <muted> <failed>": the audio reports decoded,
+                          missed, and heard that would not decode; muted: 0, 1 or ? when not yet heard.
                           Ends with status 0 on SIGTERM, SIGINT or when stdout is gone, with status 1 and one line
                           on stderr when the pad is; the microphone is turned off again in every case. Under a
                           driver not proven to ignore the microphone's reports (driver()) it sends nothing: status
@@ -90,12 +91,16 @@ class Meter:
         self._start_over()
 
     def _start_over(self):
-        self.sumsq, self.peak, self.count, self.frames, self.lost = 0, 0, 0, 0, 0
+        self.sumsq, self.peak, self.count, self.frames, self.lost, self.failed = 0, 0, 0, 0, 0, 0
 
     def audio(self, counter, samples):
+        """An audio report: its counter, and its samples, none when it would not decode."""
         if self.last is not None:
             self.lost += (counter - self.last - 1) & 0xFF
         self.last = counter
+        if not samples:
+            self.failed += 1
+            return
         sumprod = getattr(math, "sumprod", None)
         self.sumsq += sumprod(samples, samples) if sumprod else sum(v * v for v in samples)
         self.peak = max(self.peak, max(max(samples), -min(samples)))
@@ -108,7 +113,7 @@ class Meter:
     def line(self):
         rms = math.sqrt(self.sumsq / self.count) / 32768 if self.count else 0
         muted = "?" if self.muted is None else int(self.muted)
-        line = f"{dbfs(rms):.1f} {dbfs(self.peak / 32768):.1f} {self.frames} {self.lost} {muted}"
+        line = f"{dbfs(rms):.1f} {dbfs(self.peak / 32768):.1f} {self.frames} {self.lost} {muted} {self.failed}"
         self._start_over()
         return line
 
@@ -162,9 +167,7 @@ def listen(fd, decode, out=1, now=time.monotonic, stopped=lambda: False):
             if got[0] == "state":
                 meter.state(got[1])
             else:
-                samples = decode(got[2])
-                if samples:
-                    meter.audio(got[1], samples)
+                meter.audio(got[1], decode(got[2]))
     finally:
         turn_off(fd, seq + 1)
 

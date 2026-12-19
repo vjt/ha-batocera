@@ -1076,7 +1076,7 @@ class MicTest(MicCase):
         self.assertEqual(self.d.readers, {})
         self.assertEqual(self.param.read_text(), "N\n")
         with self.assertNoLogs(hb.log):
-            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 0"))  # its last line, queued meanwhile
+            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 0 0"))  # its last line, queued meanwhile
 
     def test_another_reader_of_the_hidraw_ends_ours(self):
         first = self.listen()
@@ -1175,16 +1175,16 @@ class MicTest(MicCase):
 
     def test_muted_is_said(self):
         reader = self.listen()
-        self.d.on_mic((GREY, reader, "-inf -inf 0 0 ?"))  # no state report yet
+        self.d.on_mic((GREY, reader, "-inf -inf 0 0 ? 0"))  # no state report yet
         self.step(hb.MIC_SCAN)
         self.assertEqual(self.state_of(), "listening")
-        self.d.on_mic((GREY, reader, "-inf -inf 0 0 1"))
+        self.d.on_mic((GREY, reader, "-inf -inf 0 0 1 0"))
         self.step(hb.MIC_SCAN)
         self.assertEqual(self.state_of(), "muted")
-        self.d.on_mic((GREY, reader, "-50.0 -40.0 99 0 0"))
+        self.d.on_mic((GREY, reader, "-50.0 -40.0 99 0 0 0"))
         self.step(hb.MIC_SCAN)
         self.assertEqual(self.state_of(), "listening")
-        self.d.on_mic((GREY, reader, "-inf -inf 0 0 1"))
+        self.d.on_mic((GREY, reader, "-inf -inf 0 0 1 0"))
         with self.assertLogs(hb.log, "INFO"):  # off, then on again: a reader of its own
             self.d.on_mqtt("batocera/test/mic (null)")
             self.mic()
@@ -1215,7 +1215,7 @@ class YellTest(MicCase):
         """A second of the pad's reader at db dBFS RMS, times over."""
         for _ in range(times):
             self.clock.t += 1
-            self.d.on_mic((pad, self.d.readers[pad][0], f"{db:.1f} -3.0 99 0 0"))
+            self.d.on_mic((pad, self.d.readers[pad][0], f"{db:.1f} -3.0 99 0 0 0"))
 
     def yells(self):
         return [p for t, p in self.run.published() if t == "batocera/test/yell"]
@@ -1367,7 +1367,7 @@ class YellTest(MicCase):
         self.assertEqual((self.d.windows, self.d.muted), ({}, {}))
         # Queued before its reader was ended: no settings to hear it by.
         with self.assertNoLogs(hb.log), self.assertNoLogs(hb.mic_log):
-            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 1"))
+            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 1 0"))
         self.assertEqual((self.d.windows, self.d.muted), ({}, {}))
 
     def test_a_line_after_busy_is_dropped(self):
@@ -1378,7 +1378,7 @@ class YellTest(MicCase):
             self.step(hb.MIC_SCAN)
         self.assertEqual(self.state_of(), "busy")
         with self.assertNoLogs(hb.log), self.assertNoLogs(hb.mic_log):
-            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 1"))
+            self.d.on_mic((GREY, reader, "-15.0 -3.0 99 0 1 0"))
         self.assertEqual((self.d.windows, self.d.muted), ({}, {}))
 
     def test_what_is_no_level_is_dropped(self):
@@ -1389,13 +1389,13 @@ class YellTest(MicCase):
         self.assertEqual(list(self.d.windows[GREY]), [-15.0] * 3)
 
     def test_mic_level(self):
-        self.assertEqual(hb.mic_level("-53.3 -30.1 99 0 0"), hb.Level(-53.3, -30.1, 99, 0, False))
-        self.assertIs(hb.mic_level("-53.3 -30.1 99 0 1").muted, True)
-        silent = hb.mic_level("-inf -inf 0 0 ?")
+        self.assertEqual(hb.mic_level("-53.3 -30.1 99 0 0 2"), hb.Level(-53.3, -30.1, 99, 0, False, 2))
+        self.assertIs(hb.mic_level("-53.3 -30.1 99 0 1 0").muted, True)
+        silent = hb.mic_level("-inf -inf 0 0 ? 0")
         self.assertEqual(silent.rms, -math.inf)
         self.assertIsNone(silent.muted)
         self.assertIsInstance(hb.mic_level(hb.mic.Meter().line()), hb.Level)
-        for line in ("", "a b c d e", "-53.3 -30.1 99 0", "-53.3 -30.1 99 0 2"):
+        for line in ("", "a b c d e f", "-53.3 -30.1 99 0 0", "-53.3 -30.1 99 0 2 0", "-53.3 -30.1 99 0 0 x"):
             self.assertIsNone(hb.mic_level(line), line)
 
     def test_a_box_that_cannot_draw_still_tells(self):
@@ -3357,7 +3357,7 @@ class ServeTest(TempDirTest):
             sub.say("mic", json.dumps({**json.loads(MIC), "need": 1, "window": 1}))
             self.until(lambda: readers.feeds)
             [(reader, feed)] = list(readers.feeds.items())
-            os.write(feed, b"-15.0 -3.0 99 0 0\n")
+            os.write(feed, b"-15.0 -3.0 99 0 0 0\n")
             self.until(lambda: any(t == "batocera/test/yell" for t, _ in self.run.published()))
             readers.hang_up(reader)
             self.until(lambda: state() == "failed")

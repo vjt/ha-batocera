@@ -78,8 +78,11 @@ flowchart LR
   pad's hidraw node, and looks again every 5 seconds while pads are named
   (60 seconds, for the pads and their batteries, while none is). The reader
   turns the pad's microphone on, decodes its audio with `libopus` and prints
-  one line a second: RMS and peak in dBFS, the audio reports decoded and
-  missed, and whether the pad's mute button is on. No audio leaves the
+  one line a second, `<rms> <peak> <frames> <lost> <muted> <failed>`, e.g.
+  `-53.3 -30.1 99 0 0 0`: RMS and peak in dBFS (one decimal, `-inf` for
+  silence), the audio reports decoded and missed, whether the pad's mute
+  button is on (`1`, `0`, `?` until the pad says), and the audio reports
+  heard that would not decode. No audio leaves the
   reader process: the daemon, the logs and the broker only ever see those
   numbers. The reader turns the microphone off when it ends, on SIGTERM, on
   a closed pipe or on an error, but a reader killed or dead may not have:

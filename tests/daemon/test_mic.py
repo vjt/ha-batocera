@@ -66,9 +66,16 @@ class MeterTest(unittest.TestCase):
             with self.subTest(name), patch:
                 meter = mic.Meter()
                 meter.audio(0, [16384] * 480)
-                self.assertEqual(meter.line(), "-6.0 -6.0 1 0 ?")
+                self.assertEqual(meter.line(), "-6.0 -6.0 1 0 ? 0")
                 meter.state(True)
-                self.assertEqual(meter.line(), "-inf -inf 0 0 1")
+                self.assertEqual(meter.line(), "-inf -inf 0 0 1 0")
+
+    def test_reports_that_do_not_decode(self):
+        meter = mic.Meter()
+        meter.audio(7, [])  # heard, but libopus made nothing of it
+        self.assertEqual(meter.line(), "-inf -inf 0 0 ? 1")
+        meter.audio(8, [16384] * 480)  # the next counter: nothing was lost
+        self.assertEqual(meter.line(), "-6.0 -6.0 1 0 ? 0")
 
     def test_lost_frames(self):
         for counters, lost in (((7, 8, 10), 1), ((254, 255, 0), 0)):
@@ -137,12 +144,19 @@ class ListenTest(unittest.TestCase):
             self.far.send(r)
         self.run_listen(7)
         lines = self.lines()
-        pattern = re.compile(r"^(-?\d+\.\d|-inf) (-?\d+\.\d|-inf) \d+ \d+ [01?]$")
+        pattern = re.compile(r"^(-?\d+\.\d|-inf) (-?\d+\.\d|-inf) \d+ \d+ [01?] \d+$")
         self.assertEqual(len(lines), 3)
         for line in lines:
             self.assertRegex(line, pattern)
         self.assertEqual(sum(int(line.split()[2]) for line in lines), 3)
         self.assertEqual(sum(int(line.split()[3]) for line in lines), 1)
+
+    def test_reports_that_do_not_decode_are_counted(self):
+        for r in (report(2, 7), report(2, 8)):
+            self.far.send(r)
+        mic.listen(self.pad.fileno(), lambda packet: [], out=self.wr, now=self.clock, stopped=self.stopped(7))
+        counts = [[int(n) for n in line.split()[2:4] + line.split()[5:]] for line in self.lines()]
+        self.assertEqual([sum(column) for column in zip(*counts)], [0, 0, 2])  # frames, lost, would not decode
 
     def test_the_enable_is_sent_again_every_2_seconds(self):
         self.run_listen(10)  # 5 s of clock

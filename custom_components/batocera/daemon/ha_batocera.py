@@ -1083,17 +1083,18 @@ class Level(NamedTuple):
     frames: int         # audio reports decoded
     lost: int           # audio reports missed
     muted: "bool | None"  # None: no state report said yet
+    failed: int         # audio reports heard that would not decode
 
 
 def mic_level(line):
-    """A reader's line, "<rms> <peak> <frames> <lost> <muted>" (mic.py's
-    Meter.line), as a Level; None when it is not one."""
+    """A reader's line, "<rms> <peak> <frames> <lost> <muted> <failed>"
+    (mic.py's Meter.line), as a Level; None when it is not one."""
     words = line.split()
-    if len(words) != 5 or words[4] not in ("0", "1", "?"):
+    if len(words) != 6 or words[4] not in ("0", "1", "?"):
         return None
     try:
         return Level(float(words[0]), float(words[1]), int(words[2]), int(words[3]),
-                     None if words[4] == "?" else words[4] == "1")
+                     None if words[4] == "?" else words[4] == "1", int(words[5]))
     except ValueError:
         return None
 
