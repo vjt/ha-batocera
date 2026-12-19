@@ -375,6 +375,50 @@ class OverlayTest(unittest.TestCase):
         self.assertTrue(err.startswith("overlay: "), err)
         self.assertNotIn("Traceback", err)
 
+    def test_a_compositor_that_accepts_no_one(self):
+        path = os.path.join(self.dir, "wayland-0")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(path)
+        listener.listen(0)
+        waiting = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(waiting.close)
+        waiting.connect(path)  # its one place in the queue, never accepted: the queue is full
+        p = self.start()
+        self.say(p, "warn 60")
+        self.assertEqual(self.ended(p, 5), (1, f"overlay: the compositor at {path} accepts no connection\n"))
+
+    def test_a_compositor_that_reads_nothing_holds_no_send(self):
+        path = os.path.join(self.dir, "wayland-0")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(path)
+        listener.listen(1)
+        client = overlay.Overlay(path)
+        self.addCleanup(client.leave)
+        conn, _ = listener.accept()
+        self.addCleanup(conn.close)
+        client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1)  # the least the kernel gives
+        sent = threading.Event()
+        request = overlay.message(1, 0, bytes(8))
+
+        def requests():
+            for _ in range(10000):
+                client.send(1, 0, bytes(8))
+            sent.set()
+        threading.Thread(target=requests, daemon=True).start()
+        self.assertTrue(sent.wait(5))  # none waited for the compositor
+        self.assertTrue(client.outbox)  # what the socket would not take yet
+        got = []
+        reader = threading.Thread(target=lambda: got.append(b"".join(iter(lambda: conn.recv(65536), b""))))
+        reader.start()
+        while client.outbox:  # as run() does: on to the socket when the select says it takes more
+            self.assertTrue(select.select([], [client.sock], [], 5)[1])
+            client.flush()
+        client.leave()
+        reader.join(5)
+        self.assertEqual(got, [request * 10000])
+
     def test_no_layer_shell_is_an_error(self):
         self.compositor(without="zwlr_layer_shell_v1")
         p = self.start()

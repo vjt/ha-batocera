@@ -133,8 +133,11 @@ flowchart LR
   (standard library only, no `libwayland`), a `wlr-layer-shell` surface on
   the overlay layer, so over fullscreen games, with an empty input region:
   it takes no key, pad or pointer event. The daemon tells it `warn <seconds>`
-  on its standard input, which never blocks it; a compositor that does not
-  answer ends the overlay with a line in the log, and no more.
+  on its standard input, which never blocks it. The overlay waits on the
+  compositor only in its `select`, with its standard input: its socket
+  never blocks, to connect or to send. A compositor that does not show the
+  triangle within the warn's seconds, or whose queue of connections is
+  full, ends the overlay with a line in the log, and no more.
 - A launch quits the running game first, then asks EmulationStation to launch
   the new one, as if it were picked in its menus: the hook, the lock and the
   limits see an ordinary launch.

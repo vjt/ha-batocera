@@ -5,9 +5,10 @@
                   moment it is on the screen, a later one from its own line); the compositor is reached at the first
                   one, and has that warn's seconds to let it show the triangle. Ends with status 0 when the time is
                   over, at EOF on stdin or when the compositor closes the surface; with status 1 and one line
-                  "overlay: <why>" on stderr when it cannot draw, the compositor's silence included. Any other line
-                  is said in one line on stderr. Nothing waits on the compositor but the select on stdin and its
-                  socket.
+                  "overlay: <why>" on stderr when it cannot draw, the compositor's silence included (at once when
+                  its queue of connections is full). Any other line is said in one line on stderr. Nothing waits on
+                  the compositor but the select on stdin and its socket: the socket never blocks, not to connect,
+                  not to send.
 
 A wlr-layer-shell surface on the overlay layer, its input region empty, drawn by hand into a shm buffer and spoken
 over the Wayland wire with the standard library alone. Environment: WAYLAND_DISPLAY, XDG_RUNTIME_DIR.
@@ -100,21 +101,29 @@ def draw_warning(buf, width, height):
 
 class Overlay:
     """The triangle on one compositor: `start()` asks for it, `pump()` takes what the compositor says, which puts it
-    on the screen (`shown`: when) or takes it away (`closed`); `leave()` hangs up."""
+    on the screen (`shown`: when) or takes it away (`closed`); `leave()` hangs up. Its socket never blocks: a request
+    waits in `outbox` until the socket takes it (`flush()`, again when the select says it is writable), and the
+    triangle is shown once the commit that draws it has gone out."""
 
     def __init__(self, path):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.setblocking(False)
         try:
-            self.sock.connect(path)
+            self.sock.connect(path)  # a Unix socket's: done at once, or EAGAIN when the queue is full
+        except BlockingIOError:
+            self.sock.close()
+            raise Failure(f"the compositor at {path} accepts no connection") from None
         except OSError as e:
             self.sock.close()
             raise Failure(f"no compositor at {path}: {e.strerror}") from None
         self.last_id = DISPLAY
         self.inbox = b""
+        self.outbox = []  # [bytes, its descriptors] the socket has not taken yet, oldest first
         self.hung_up = False
+        self.drawn = False  # the commit that shows it is made, maybe not yet sent
         self.registry = self.listed = self.shm = self.surface = self.layer = None
         self.globals = {}  # interface -> (name, version)
-        self.shown = None  # time.monotonic() of the commit that shows it
+        self.shown = None  # time.monotonic() once the commit that shows it has gone out
         self.closed = False
 
     def new(self):
@@ -122,19 +131,48 @@ class Overlay:
         return self.last_id
 
     def send(self, obj, opcode, payload=b"", fds=()):
+        """A request, with copies of the descriptors it passes, after those queued: the socket gets what it takes
+        now."""
         if self.hung_up:
             return
-        data = message(obj, opcode, payload)
-        try:
-            sent = socket.send_fds(self.sock, [data], fds) if fds else 0
-            self.sock.sendall(data[sent:])
-        except (BrokenPipeError, ConnectionResetError):
-            self.hung_up = True  # as libwayland: what the compositor said before it hung up is still to be read
+        self.outbox.append([message(obj, opcode, payload), [os.dup(fd) for fd in fds]])
+        self.flush()
+
+    def flush(self):
+        """As much of the outbox as the socket takes, never waiting; a request's descriptors go with its first
+        byte. The outbox empty after the drawing's commit: the triangle is shown."""
+        while self.outbox and not self.hung_up:
+            data, fds = self.outbox[0]
+            try:
+                sent = socket.send_fds(self.sock, [data], fds) if fds else self.sock.send(data)
+            except BlockingIOError:
+                break
+            except (BrokenPipeError, ConnectionResetError):
+                self.hung_up = True  # as libwayland: what the compositor said before it hung up is still to be read
+                self.drop()
+                break
+            for fd in fds:
+                os.close(fd)
+            if sent < len(data):
+                self.outbox[0] = [data[sent:], []]
+            else:
+                self.outbox.pop(0)
+        if self.drawn and not self.outbox and self.shown is None:
+            self.shown = time.monotonic()
+
+    def drop(self):
+        """The outbox emptied unsent, its descriptors closed."""
+        for _, fds in self.outbox:
+            for fd in fds:
+                os.close(fd)
+        self.outbox = []
 
     def pump(self):
         """Read what the socket holds, at least one byte, and handle each whole event in it."""
         try:
             data = self.sock.recv(65536)
+        except BlockingIOError:  # nothing after all
+            return
         except ConnectionResetError:
             data = b""
         if not data:
@@ -163,7 +201,7 @@ class Overlay:
         elif obj == self.layer and opcode == 0:  # configure(serial, width, height)
             serial, width, height = struct.unpack_from("=III", payload)
             self.send(self.layer, 6, uints(serial))  # ack_configure
-            if self.shown is None:
+            if not self.drawn:
                 self.draw(width, height)
         elif obj == self.layer and opcode == 1:  # closed
             if self.shown is None:
@@ -219,11 +257,13 @@ class Overlay:
         self.send(pool, 1)  # destroy: the buffer keeps the memory
         self.send(self.surface, 1, uints(buffer) + ints(0, 0))  # attach
         self.send(self.surface, 9, ints(0, 0, width, height))  # damage_buffer
+        self.drawn = True
         self.send(self.surface, 6)  # commit
-        self.shown = time.monotonic()
 
     def leave(self):
-        """Hang up: the compositor destroys what was ours, the triangle with it. Nothing to wait for."""
+        """Hang up: the compositor destroys what was ours, the triangle with it. Nothing to wait for; what was not
+        sent goes."""
+        self.drop()
         self.sock.close()
 
 
@@ -252,7 +292,10 @@ def run():
     pending = b""
     while True:
         timeout = None if asked is None else max(0.0, ends(asked, overlay.shown) - time.monotonic())
-        ready = select.select([stdin] + ([overlay.sock] if overlay else []), [], [], timeout)[0]
+        writing = [overlay.sock] if overlay and overlay.outbox else []
+        ready, writable, _ = select.select([stdin] + ([overlay.sock] if overlay else []), writing, [], timeout)
+        if writable:
+            overlay.flush()
         if overlay and overlay.sock in ready:
             overlay.pump()
             if overlay.closed:
