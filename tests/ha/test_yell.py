@@ -493,7 +493,10 @@ async def test_a_stock_driver_is_a_repair_while_the_toggle_is_on(hass, mqtt_mock
     assert found.translation_key == "mic_driver"
     assert found.severity == ir.IssueSeverity.ERROR
     assert not found.is_fixable
-    assert found.translation_placeholders == {"name": "Arcade"}
+    assert found.translation_placeholders == {
+        "name": "Arcade",
+        "url": "https://github.com/vjt/dualsense-mic",
+    }
     await said(hass, driver="ok", grey="off")
     assert driver_issue(hass, setup) is None
     await said(hass, driver="stock", grey="off")

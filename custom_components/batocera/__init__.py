@@ -164,6 +164,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: BatoceraConfigEntry) -> 
     if CONF_PRIVATE_KEY in entry.data:  # installed from Home Assistant
         _keep_daemon_updated(hass, entry, box)
     _warn_about_public_web(hass, entry, box)
+    _warn_about_stock_driver(hass, entry, box)
     await box.async_setup(entry)
     entry.runtime_data = box
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -192,6 +193,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: BatoceraConfigEntry) ->
     await hass.async_add_executor_job(CoverCache.remove, _covers_dir(hass, entry))
     ir.async_delete_issue(hass, DOMAIN, _issue_id(entry))
     ir.async_delete_issue(hass, DOMAIN, _public_web_issue_id(entry))
+    ir.async_delete_issue(hass, DOMAIN, _mic_driver_issue_id(entry))
     if login := entry.data.get(CONF_MQTT_LOGIN):  # added to the Mosquitto add-on
         await mqtt_setup.async_remove_login(hass, login)
 
@@ -232,6 +234,43 @@ def _warn_about_public_web(hass: HomeAssistant, entry: ConfigEntry, box: Box) ->
             )
         else:
             ir.async_delete_issue(hass, DOMAIN, _public_web_issue_id(entry))
+
+    entry.async_on_unload(box.add_listener(check))
+
+
+MIC_DRIVER_URL = "https://github.com/vjt/dualsense-mic"
+
+
+def _mic_driver_issue_id(entry: ConfigEntry) -> str:
+    return f"mic_driver_{entry.entry_id}"
+
+
+def _warn_about_stock_driver(hass: HomeAssistant, entry: ConfigEntry, box: Box) -> None:
+    """A Repair issue while Microphone is on and the box's hid-playstation
+    driver is stock: it reads the microphone reports as stick and button
+    input. It only explains what is missing: the box's kernel is the
+    owner's."""
+    shown = False
+
+    @callback
+    def check() -> None:
+        nonlocal shown
+        stock = box.mic_on and (box.mic_state or {}).get("driver") == "stock"
+        if stock == shown:
+            return
+        shown = stock
+        if shown:
+            ir.async_create_issue(
+                hass,
+                DOMAIN,
+                _mic_driver_issue_id(entry),
+                is_fixable=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key="mic_driver",
+                translation_placeholders={"name": entry.title, "url": MIC_DRIVER_URL},
+            )
+        else:
+            ir.async_delete_issue(hass, DOMAIN, _mic_driver_issue_id(entry))
 
     entry.async_on_unload(box.add_listener(check))
 
