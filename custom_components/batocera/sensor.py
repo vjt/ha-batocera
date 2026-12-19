@@ -27,6 +27,7 @@ async def async_setup_entry(
             Sensor(box, "system", "System", lambda b: b.system),
             SessionStart(box, "started_at", "Session start", lambda b: b.started_at),
             PlaytimeToday(box),
+            YellsToday(box),
         ]
     )
 
@@ -64,3 +65,24 @@ class PlaytimeToday(BatoceraEntity, SensorEntity):
     @property
     def native_value(self) -> int:
         return int(self.box.playtime() // 60)
+
+
+class YellsToday(BatoceraEntity, SensorEntity):
+    """The yells the box heard since local midnight, while its microphone
+    listens."""
+
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_icon = "mdi:account-voice"
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, box: Box) -> None:
+        super().__init__(box, "yells_today", "Yells today")
+
+    @property
+    def native_value(self) -> int:
+        return self.box.yells_today()
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str | None]:
+        last = self.box.yell_last
+        return {"last": last.isoformat() if last else None}

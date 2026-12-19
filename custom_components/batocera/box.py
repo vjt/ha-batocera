@@ -38,6 +38,7 @@ from .const import (
     CONF_WAKE_MAC,
     DOMAIN,
     EVENT_WARNING,
+    EVENT_YELL,
 )
 from .stats import Session, SessionLog
 from .wake import LIMITED_BROADCAST, ipv4_address, mac_address
@@ -113,6 +114,37 @@ def _mic_state(text: str) -> dict[str, Any] | None:
         return None
     pads = [pad for row in rows if (pad := _mic_pad(row))]
     return {"driver": report["driver"], "opus": report.get("opus") is True, "pads": pads}
+
+
+# The daemon keeps a window of 60 levels at most (its WINDOW_MAX).
+YELL_LEVELS_MAX = 60
+
+
+def _number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _yell(text: str) -> dict[str, Any] | None:
+    """A yell of the daemon (see docs/internals.md), its fields checked and
+    its time parsed; None when it is not one."""
+    try:
+        yell = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(yell, dict):
+        return None
+    at, pad, levels, threshold = (yell.get(k) for k in ("at", "pad", "levels", "threshold"))
+    if not isinstance(at, str) or (when := dt_util.parse_datetime(at)) is None or when.tzinfo is None:
+        return None
+    if (
+        not isinstance(pad, str)
+        or not isinstance(levels, list)
+        or len(levels) > YELL_LEVELS_MAX
+        or not all(level is None or _number(level) for level in levels)
+        or not _number(threshold)
+    ):
+        return None
+    return {"at": when, "pad": pad, "levels": levels, "threshold": threshold}
 
 
 class BoxError(Exception):
@@ -435,6 +467,9 @@ class Box:
         self.mic_on = False
         self.yell_threshold = YELL_THRESHOLD
         self.mic_state: dict[str, Any] | None = None
+        # The yells heard today, and the time of the last one heard.
+        self.yell_count = 0
+        self.yell_last: datetime | None = None
         self._mic_sent = ""
         self._stop_sent: datetime | None = None
         self._warned: datetime | None = None
@@ -451,6 +486,9 @@ class Box:
             self.manual_lock = data["manual_lock"]
             self.mic_on = data.get("mic_on", False)  # older stores have none
             self.yell_threshold = data.get("yell_threshold", YELL_THRESHOLD)
+            self.yell_count = data.get("yell_count", 0)  # older stores have none
+            if data.get("yell_last"):
+                self.yell_last = dt_util.parse_datetime(data["yell_last"])
             for key in ("play_block", "play_break", "warn_before"):
                 setattr(self, key, data.get(key, getattr(self, key)))  # older stores have none
             if data.get("warned"):
@@ -596,12 +634,42 @@ class Box:
             return
         elif leaf == "mic_state":
             self.mic_state = _mic_state(text)
+        elif leaf == "yell":
+            self._on_yell(text)
+            return
         else:
             return
         if self._offline and self.state == "playing":
             # Retained, whatever their order: a game the box is not there
             # to play, or no longer.
             self._cut = True
+        self._update()
+
+    def _on_yell(self, text: str) -> None:
+        """A yell the box heard: counted and fired as an event, while the
+        microphone is on. A malformed one, one seen again (not after the last)
+        and one heard with the microphone off are dropped."""
+        if not self.mic_on or (yell := _yell(text)) is None:
+            return
+        at = yell["at"]
+        if self.yell_last is not None and at <= self.yell_last:
+            return
+        self._roll_day()
+        self.yell_count += 1
+        self.yell_last = at
+        self._save()
+        self.hass.bus.async_fire(
+            EVENT_YELL,
+            {
+                "entry_id": self.entry_id,
+                "name": self.name,
+                "action": "detected",
+                "count": self.yell_count,
+                "pad": yell["pad"],
+                "levels": yell["levels"],
+                "threshold": yell["threshold"],
+            },
+        )
         self._update()
 
     @callback
@@ -821,8 +889,19 @@ class Box:
 
     def _roll_day(self) -> None:
         if (today := dt_util.now().date()) != self.day:
-            self.day, self.played = today, 0.0
+            self.day, self.played, self.yell_count = today, 0.0, 0
             self._save()
+
+    def yells_today(self) -> int:
+        return self.yell_count if self.day == dt_util.now().date() else 0
+
+    def reset_yells(self) -> None:
+        """Today's yells from zero; the last one stays, so one seen again is
+        not counted."""
+        self._roll_day()
+        self.yell_count = 0
+        self._save()
+        self._update()
 
     def playtime(self) -> float:
         """Seconds played today, the running session included."""
@@ -1107,6 +1186,8 @@ class Box:
             "manual_lock": self.manual_lock,
             "mic_on": self.mic_on,
             "yell_threshold": self.yell_threshold,
+            "yell_count": self.yell_count,
+            "yell_last": self.yell_last.isoformat() if self.yell_last else None,
             "play_block": self.play_block,
             "play_break": self.play_break,
             "warn_before": self.warn_before,
