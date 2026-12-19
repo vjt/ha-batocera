@@ -1564,17 +1564,19 @@ class Daemon:
             os.close(fd)
 
     def yell(self, pad):
-        """The pad's window is a yell: told to Home Assistant (not
-        retained: it is an event), the triangle drawn, every window emptied
-        and nothing heard for MIC_DEAF s."""
+        """The pad's window is a yell: the triangle drawn, then told to
+        Home Assistant (not retained: it is an event; a broker slow to
+        answer delays no triangle), every window emptied and nothing heard
+        for MIC_DEAF s."""
         window = list(self.windows[pad])
+        at = self.now()
+        self.warn(WARN_SECONDS)
         self.pub("yell", json.dumps({
-            "at": iso(self.now()),
+            "at": iso(at),
             "pad": pad,
             "levels": [rms if math.isfinite(rms) else None for rms in window],  # null: silence
             "threshold": self.mic["threshold"],
         }), retain=False)
-        self.warn(WARN_SECONDS)
         self.windows.clear()
         self.deaf_until = self.now() + MIC_DEAF
         log.info("yell from %s: %s", pad, " ".join(f"{rms:.1f}" for rms in window))

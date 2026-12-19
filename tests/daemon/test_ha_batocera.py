@@ -1156,6 +1156,19 @@ class YellTest(MicCase):
         self.assertNotIn("-r", self.run.calls[-1][0])
         self.assertEqual(self.d.spawn_overlay.written, [b"warn 6\n"])
 
+    def test_the_triangle_is_drawn_before_the_broker_is_told(self):
+        drawn = []  # what the overlay had been told when the yell went out
+        pub = self.d.pub
+
+        def told(leaf, payload, retain=True):
+            if leaf == "yell":
+                drawn.append(list(self.d.spawn_overlay.written))
+            pub(leaf, payload, retain)
+        self.d.pub = told
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+        self.assertEqual(drawn, [[b"warn 6\n"]])  # a broker slow to answer delays no triangle
+
     def test_need_of_window(self):                 # 8 of the last 12, not 8 in a row
         for db, times in ((-15, 4), (-50, 4), (-15, 3)):
             self.hear(db, times=times)
