@@ -273,6 +273,22 @@ async def test_without_pads_the_options_have_no_such_field(hass, mqtt_mock, setu
     assert "mic_pads" not in [str(key) for key in result["data_schema"].schema]
 
 
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+@pytest.mark.parametrize(("on", "expected"), [(True, [(MIC, "", True)]), (False, [])])
+async def test_deleting_the_box_turns_its_microphone_off(
+    hass, mqtt_mock, setup, freezer, on, expected
+):
+    await said(hass, grey="off")
+    await pick(hass, setup, GREY)
+    if on:
+        await call(hass, "switch", "turn_on", SWITCH)
+    await advance(hass, freezer, seconds=5)  # the store is written
+    mqtt_mock.async_publish.reset_mock()
+    await hass.config_entries.async_remove(setup.entry_id)
+    await hass.async_block_till_done()
+    assert mic(mqtt_mock) == expected
+
+
 # --- the yells of today ---------------------------------------------------
 
 

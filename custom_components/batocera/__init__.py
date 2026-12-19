@@ -12,14 +12,14 @@ from homeassistant.components import mqtt, websocket_api
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_HOST, Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from . import installer, mqtt_setup
 from .box import Box, Game
-from .const import CONF_MQTT_LOGIN, CONF_PRIVATE_KEY, DOMAIN
+from .const import CONF_MQTT_LOGIN, CONF_PRIVATE_KEY, CONF_TOPIC, DOMAIN
 from .covers import CoverCache
 from .info import InfoCache
 from .live import LiveView
@@ -188,14 +188,31 @@ async def async_unload_entry(hass: HomeAssistant, entry: BatoceraConfigEntry) ->
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: BatoceraConfigEntry) -> None:
-    await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}").async_remove()
+    store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
+    mic_on = ((await store.async_load()) or {}).get("mic_on", False)
+    await store.async_remove()
     await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.sessions").async_remove()
     await hass.async_add_executor_job(CoverCache.remove, _covers_dir(hass, entry))
     ir.async_delete_issue(hass, DOMAIN, _issue_id(entry))
     ir.async_delete_issue(hass, DOMAIN, _public_web_issue_id(entry))
     ir.async_delete_issue(hass, DOMAIN, _mic_driver_issue_id(entry))
+    if mic_on:
+        await _stop_listening(hass, entry)
     if login := entry.data.get(CONF_MQTT_LOGIN):  # added to the Mosquitto add-on
         await mqtt_setup.async_remove_login(hass, login)
+
+
+async def _stop_listening(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clear the retained mic of a box deleted with its microphone on: the
+    box obeys the last one it got, after every reboot too, and nothing would
+    be left in Home Assistant to turn its microphone off."""
+    if not await mqtt.async_wait_for_mqtt_client(hass):
+        _LOGGER.warning("%s: MQTT is not available, the microphone stays on", entry.title)
+        return
+    try:
+        await mqtt.async_publish(hass, f"{entry.data[CONF_TOPIC]}/mic", "", 1, True)
+    except HomeAssistantError as err:
+        _LOGGER.warning("%s: cannot turn the microphone off: %s", entry.title, err)
 
 
 def _covers_dir(hass: HomeAssistant, entry: ConfigEntry) -> Path:

@@ -317,6 +317,8 @@ What it needs:
 To turn it on, enable the four entities of the box (`switch.arcade_microphone`
 and the three below, disabled until enabled), pick the pads in "Listening
 pads" in the integration's options, and turn Microphone on.
+Deleting the box from the integration turns its microphone off; while Home
+Assistant is down or the entry disabled, the box keeps listening.
 
 `number.arcade_yell_threshold` sets the loudness in dBFS, from -40 to -10,
 -25 by default; lower is more sensitive. It is a yell when 8 of the last 12
