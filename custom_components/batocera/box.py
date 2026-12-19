@@ -134,7 +134,11 @@ def _yell(text: str) -> dict[str, Any] | None:
     if not isinstance(yell, dict):
         return None
     at, pad, levels, threshold = (yell.get(k) for k in ("at", "pad", "levels", "threshold"))
-    if not isinstance(at, str) or (when := dt_util.parse_datetime(at)) is None or when.tzinfo is None:
+    try:
+        when = dt_util.parse_datetime(at) if isinstance(at, str) else None
+    except ValueError:  # well formed, but no such time
+        return None
+    if when is None or when.tzinfo is None:
         return None
     if (
         not isinstance(pad, str)

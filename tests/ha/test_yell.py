@@ -469,7 +469,7 @@ async def test_the_count_is_saved(hass, mqtt_mock, setup, hass_storage, freezer)
 
 
 @pytest.mark.usefixtures("entity_registry_enabled_by_default")
-async def test_what_is_no_yell_is_dropped(hass, mqtt_mock, setup):
+async def test_what_is_no_yell_is_dropped(hass, mqtt_mock, setup, caplog):
     events = async_capture_events(hass, "batocera_yell")
     await listening(hass, setup)
     good = {"at": "2026-03-02T18:00:05+00:00", "pad": GREY, "levels": [-15.0], "threshold": -25}
@@ -479,6 +479,7 @@ async def test_what_is_no_yell_is_dropped(hass, mqtt_mock, setup):
         "[]",
         {**good, "at": "soon"},
         {**good, "at": "2026-03-02T18:00:05"},
+        {**good, "at": "2026-02-30T25:00:00+00:00"},
         {**good, "levels": "loud"},
         {**good, "levels": [-15.0] * 61},
         {**good, "levels": ["x"]},
@@ -489,6 +490,7 @@ async def test_what_is_no_yell_is_dropped(hass, mqtt_mock, setup):
         await hass.async_block_till_done()
     assert count(hass) == 0
     assert not events
+    assert "Exception in" not in caplog.text  # dropped, not raised
     for ok in ({**good, "levels": [None, -15.0]}, {**good, "at": "2026-03-02T18:00:06+00:00", "levels": [-15.0] * 60}):
         fire(hass, "yell", json.dumps(ok))
         await hass.async_block_till_done()
