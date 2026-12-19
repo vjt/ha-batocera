@@ -135,12 +135,14 @@
           "control_users": "Users who may launch, pause and stop games, and power the box on and off",
           "voice": "Voice",
           "voice_language": "Voice language",
-          "voice_name": "Voice name"
+          "voice_name": "Voice name",
+          "mic_pads": "Listening pads"
         },
         "data_description": {
           "voice": "A text-to-speech entity. With one, the box says the warning before a stop and, at the stop, when games are allowed again, in English, on its audio output. Empty, nothing is said.",
           "voice_language": "For an engine with several languages: the one to speak, as the engine names it, like en-US. Empty, the engine's own.",
-          "voice_name": "For an engine with several voices: one of them, as the engine names it. Empty, the engine's own."
+          "voice_name": "For an engine with several voices: one of them, as the engine names it. Empty, the engine's own.",
+          "mic_pads": "The DualSense pads, on Bluetooth, whose microphone listens while Microphone is on. Only loudness is measured, on the box: no audio leaves it."
         },
         "sections": {
           "advanced": {
@@ -235,6 +237,12 @@
     },
     "pause_failed": {
       "message": "{name} could not pause or resume the game: {reason}."
+    },
+    "mic_no_daemon": {
+      "message": "{name} has not said it can listen: the ha-batocera daemon on the box is older than that. Update it."
+    },
+    "mic_no_pads": {
+      "message": "{name} has no pad to listen to: pick the listening pads in the integration's options."
     }
   }
 }
