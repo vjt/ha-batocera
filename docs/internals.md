@@ -14,7 +14,7 @@ flowchart LR
     daemon -->|"games, launch on 127.0.0.1:1234"| es[EmulationStation]
     daemon -->|"stop"| swiss[batocera-es-swissknife]
   end
-  daemon -->|"state, screen, catalog/*, resp/*, mic_state, yell"| broker[MQTT broker]
+  daemon -->|"state, screen, catalog/*, resp/*, mic_state, yell, frozen"| broker[MQTT broker]
   broker -->|"cmd, lock, req, watch, say, mic"| daemon
   broker -->|"what the box publishes"| ha["Home Assistant: media player, page, limits"]
   ha -->|"cmd, lock, req, watch, say, mic"| broker
@@ -135,18 +135,62 @@ flowchart LR
   are above the threshold it is a yell. The daemon then draws the warning
   triangle for 6 seconds, publishes `yell` (not retained), empties every
   window and hears nothing for 30 seconds. Nothing is heard either while a
-  sentence plays on `say`, so the box does not answer its own voice. A new
-  `mic` empties the windows.
-- The triangle is drawn by `overlay.py`, started at the first yell and
-  ended when its time is over (the next yell starts it again): a client of the Wayland compositor over its socket
+  sentence plays on `say`, so the box does not answer its own voice, nor
+  during a freeze. A new `mic` empties the windows.
+- A freeze (the `freeze` request) stops the running game for a while and
+  lets it go on, never quitting it. Home Assistant decides it and for how
+  long; from then on the box needs nobody:
+  - the launcher gets a SIGSTOP, then every process under it. The launcher
+    first: stopped, it starts nothing more, so a game caught while it starts
+    waits there, its emulator not yet run. The daemon looks for processes
+    again until a look finds none it has not stopped;
+  - `overlay.py` darkens the screen and counts the time left down, over the
+    game. A box that cannot draw freezes the game all the same. When the
+    compositor closes it, as when the TV goes off and on, the daemon starts
+    it again with the time left, at its next look (15 seconds at most). One
+    that failed, as it does when there is no screen yet, is not started
+    again;
+  - no game starts: a launch request answers `locked`, a game started from
+    EmulationStation is quit, as under `lock`. `lock` itself is not touched;
+  - the thaw is the daemon's own timer, on a clock nobody sets, so it comes
+    with Home Assistant or the broker away, whatever happens to the time of
+    day: a SIGCONT to all it stopped, the overlay cleared, `frozen`
+    published. A `thaw` request brings it forward. It waits its turn on the
+    daemon's loop: a message the broker does not answer can delay it by
+    about ten seconds;
+  - a game quit meanwhile (`stop`, a shutdown) is continued first, so that
+    it saves and leaves. One killed on the box itself is not ("Kill it!" in
+    the control center, EmulationStation's `/emukill`): that finds the
+    emulator stopped, and kills it without a clean exit. When a game ends
+    during a freeze the countdown and the refusals go on to the freeze's
+    end;
+  - a freeze with no game running is the countdown and the refusals alone.
+- A game is never left stopped by a daemon that is gone. Before it stops a
+  process the daemon writes its pid to the freeze's guard, a small shell of
+  its own session that waits on a pipe from the daemon and sends a SIGCONT
+  to every pid it was told when the pipe closes. A daemon told to leave
+  thaws by itself; one killed outright, or out of memory, closes the pipe by
+  ending. Without the guard there is no freeze (`failed`). Nothing about a
+  freeze is kept over a restart of the daemon: the game then goes on, and
+  the session it adopts starts without frozen intervals.
+- The triangle and a freeze's countdown are drawn by `overlay.py`, started
+  when there is something to draw and ended when its time is over (the next
+  one starts it again): a client of the Wayland compositor over its socket
   (standard library only, no `libwayland`), a `wlr-layer-shell` surface on
   the overlay layer, so over fullscreen games, with an empty input region:
-  it takes no key, pad or pointer event. The daemon tells it `warn <seconds>`
-  on its standard input, which never blocks it. The overlay waits on the
-  compositor only in its `select`, with its standard input: its socket
-  never blocks, to connect or to send. A compositor that does not show the
-  triangle within the warn's seconds, or whose queue of connections is
-  full, ends the overlay with a line in the log, and no more.
+  it takes no key, pad or pointer event. The daemon writes a command a line
+  on its standard input, which never blocks it: `warn <seconds>` (the
+  triangle), `freeze <seconds>` (a dark veil, the triangle and the minutes
+  and seconds left, in place of a triangle; a `warn` meanwhile is ignored)
+  and `clear`, which ends it, as closing its input does. The countdown is on
+  the overlay's own monotonic clock, in two buffers, made again when the
+  compositor gives the surface another size: each second it draws
+  the digits on one the compositor has released, and says that only their
+  rectangle changed. The overlay waits on the compositor only in its
+  `select`, with its standard input: its socket never blocks, to connect or
+  to send. A compositor that does not show the picture within the command's
+  seconds, or whose queue of connections is full, ends the overlay with a
+  line in the log, and no more.
 - A launch quits the running game first, then asks EmulationStation to launch
   the new one, as if it were picked in its menus: the hook, the lock and the
   limits see an ordinary launch.
@@ -200,7 +244,7 @@ Files on the box:
 | `/userdata/system/ha-batocera/mosquitto_pub`, `mosquitto_sub` | broker options, one per line: `-h mqtt.example.lan`, `-p 1883`, `-u user`, `-P password`; TLS options such as `--cafile` work too |
 | `/userdata/system/logs/ha-batocera.log` | the daemon's log |
 | `/userdata/system/logs/ha-batocera-mic.log` | a line a second per listening pad: `<pad> <rms> <peak> <frames> <lost>` (dBFS), to set the threshold by; two files of 5 MB at most (`.1` the older); made at the first line, so a box whose pads never listened has none |
-| `/userdata/system/ha-batocera/mic.py`, `overlay.py` | the pads' microphone reader and the warning triangle, started by the daemon |
+| `/userdata/system/ha-batocera/mic.py`, `overlay.py` | the pads' microphone reader, and the warning triangle and a freeze's countdown, started by the daemon |
 | `/var/run/ha-batocera.mute` | while a reader runs: the value `ignore_mic_mute_button` had before; gone with the last reader |
 
 After changing any of them: `batocera-services stop ha_batocera; batocera-services start ha_batocera`.
@@ -287,11 +331,12 @@ All under `batocera/<device>/` (the prefix is set by `topic_prefix` and
 | `started_at` | yes | box | ISO 8601 UTC timestamp of the game start, empty when idle |
 | `cover` | yes | box | raw JPEG bytes (at most 512 px a side, 500 KB), empty when there is none |
 | `screen` | yes | box | raw JPEG bytes, 640 px wide (at most 500 KB): what the TV shows; empty when there is no screenshot or the box shut down |
-| `last_session` | yes | box | JSON: `game`, `game_id` (its id in the catalog; daemons before 0.10 leave it out), `system`, `emulator`, `started_at`, `ended_at`, `seconds` |
+| `last_session` | yes | box | JSON: `game`, `game_id` (its id in the catalog; daemons before 0.10 leave it out), `system`, `emulator`, `started_at`, `ended_at`, `seconds` (from start to end, frozen or not), `frozen` (its frozen intervals, a list of `["<start>", "<end>"]` in ISO 8601 UTC, `[]` when none; daemons before 0.16.0 leave it out) |
 | `version` | yes | box | the daemon's version |
 | `game_id` | yes | box | the running game's id in the catalog, empty when idle |
 | `pausable` | yes | box | `ON` / `OFF`: whether the running emulator has a pause hotkey; empty when idle or not known |
 | `paused` | yes | box | `ON` / `OFF`, as far as the daemon knows; empty when idle |
+| `frozen` | yes | box | empty when there is no freeze and the running session has had none; else JSON: `until` (ISO 8601 UTC; `null` when no freeze runs) and `session`, the running session's frozen intervals as in `last_session`, oldest first, the one of a freeze that runs ending at `until`; `[]` with no game. Daemons before 0.16.0 do not publish it |
 | `public_web_access` | yes | box | `ON` / `OFF`: whether EmulationStation's web API is open to the network |
 | `network` | yes | box | JSON: how to wake the box, see below |
 | `catalog/index` | yes | box | JSON: the systems in the catalog, see below |
@@ -469,17 +514,19 @@ bigger than 4 KB, or without a valid id, are dropped.
 | `op` | Other fields | Answer when it works |
 |------|--------------|----------------------|
 | `cover` | `system`, `game` (an id from the catalog); or `system`, `folder` (a folder the index gives a picture for) | `jpeg`: the game's cover, or the folder's picture, base64, at most 256 px a side. `no_cover` for a folder without a picture, or not in the catalog |
+| `freeze` | `seconds`: a whole number, 1 to 3600 | `until`: when it ends (ISO 8601 UTC); `game`: whether a game was stopped (see How it works). `frozen` while another freeze runs: that one goes on as it was. `failed` when its guard could not be started: nothing stays stopped |
 | `info` | `system`, `game` | `desc`, `developer`, `publisher` (text; the description cut at 2 KB, the others at 256 bytes) and `gametime` (seconds played in all), from EmulationStation's `/systems/<system>/games/<id>`, one game at a time; and `size`, the bytes the game takes, measured then: a file's size; an `.m3u` with every disc it lists (and the tracks of a `.cue` among them), a `.cue` with every `FILE` it names, each relative to the list's folder; a folder, every file under it, symlinks not followed. Each file counted once; one missing or unreadable is left out. A folder of more than 50000 files and folders is not measured, and at most 64 KB of a list is read. Each field left out when empty |
 | `launch` | `system`, `game` | nothing more, once EmulationStation was asked to launch it |
-| `pause` | `paused`: `true` or `false` | `paused`: what the daemon believes now |
+| `pause` | `paused`: `true` or `false` | `paused`: what the daemon believes now. `frozen` during a freeze: the game would take the hotkey at the thaw |
 | `refresh` | none | nothing more; the catalog is read again |
 | `shutdown` | none | nothing more, once EmulationStation was asked to quit; the box then powers off (see How it works). `busy` when EmulationStation is not idle 10 seconds after the game, `es_unreachable` when it does not answer: the box stays on. Without EmulationStation running, the box powers off at once |
 | `search` | `query` (text), optionally `system` | `games`: the ids of the games (of that system, or of all) whose description holds the query and whose name does not, by name, at most 200; none for a query under 3 characters. Accents, case and line breaks aside; from the descriptions the daemon keeps with the catalog, EmulationStation is not asked |
+| `thaw` | none | nothing more: the freeze is over, or there was none |
 
 Answers are `{"id": ..., "ok": true, ...}` or `{"id": ..., "ok": false,
 "error": ...}`, where the error is one of `bad_request`, `unknown_game`,
 `no_cover`, `locked`, `busy`, `not_playing`, `not_pausable`,
-`es_unreachable`, `shutting_down` or `failed`.
+`es_unreachable`, `shutting_down`, `frozen` or `failed`.
 
 `cover`, `info` and `search` only read what the daemon keeps, and are
 answered side by side, each on a thread of its own (see How it works):
@@ -489,17 +536,18 @@ once. The others are answered by the loop, one after the other.
 The box launches only games from its own catalog: a request names a game by
 its id, never by a path, and a folder by its name in the catalog, whose
 picture is the file the catalog read. It refuses to launch while the lock
-is on. A launch first quits the running game, as `stop` does, and waits for
-EmulationStation to be idle again.
+is on or a freeze runs. A launch first quits the running game, as `stop`
+does, and waits for EmulationStation to be idle again.
 
 Pause sends the emulator its pause hotkey through Batocera's `hotkeygen`.
 The hotkey toggles, and the emulator says nothing back: `paused` is the
 daemon's belief, not a measurement.
 
-While the box shuts down, a launch or another shutdown answers
+While the box shuts down, a launch, a freeze or another shutdown answers
 `shutting_down`, a launch waiting for EmulationStation is answered so, and
 a game that starts anyway is quit. A daemon from before shutdowns answers
-`bad_request`, and Home Assistant says it must be updated.
+`bad_request`, and Home Assistant says it must be updated. One before
+0.16.0 answers it to `freeze` and `thaw`.
 
 ## Play statistics
 

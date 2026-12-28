@@ -221,6 +221,28 @@ class Clock:
         return self.t
 
 
+class ClockTest(unittest.TestCase):
+    """The time of day can be set while the daemon runs, as by NTP on a box
+    with a wrong clock: no delay moves with it. The other tests that wait
+    move the uptime only, too, where nothing is told by the time of day."""
+
+    def test_timers_run_on_the_uptime(self):
+        day, up, ran = Clock(), Clock(100.0), []
+        d = hb.Daemon("batocera/test", {}, run=Recorder(), now=day, uptime=up)
+        d.at("x", 10, lambda: ran.append(up.t))
+        for step in (3600, -7200):
+            day.t += step
+            d.run_timers()
+            self.assertEqual((ran, d.timeout()), ([], 10), step)
+        up.t += 10
+        d.run_timers()
+        self.assertEqual(ran, [110.0])
+
+    def test_the_uptime(self):
+        self.assertAlmostEqual(hb.uptime(), float(Path("/proc/uptime").read_text().split()[0]), delta=1)
+        self.assertIs(hb.Daemon("batocera/test", {}).uptime, hb.uptime)
+
+
 class TempDirTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -259,6 +281,21 @@ class StartTimeTest(TempDirTest):
             b"77 (a) b\xff\xfe) S 1 77 77 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 12345 1000 50\n")
         self.assertEqual(hb.starttime(77, self.tmp), "12345")
         self.assertIsNone(hb.starttime(78, self.tmp))  # gone
+
+
+class DescendantsTest(TempDirTest):
+    def test_a_name_cut_inside_a_character(self):
+        script = self.tmp / ("a" * 14 + "\u00e9")  # the kernel keeps 15 bytes of a name: half of the last letter
+        script.write_text("#!/bin/sh\nsleep 300 &\nwait\n")
+        script.chmod(0o755)
+        launcher = subprocess.Popen(["sh", "-c", '"$1"; :', "sh", str(script)], start_new_session=True)
+        self.addCleanup(launcher.wait)
+        self.addCleanup(os.killpg, launcher.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while len(found := hb.descendants(launcher.pid)) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(found), 2)  # the script and its child
+        self.assertEqual(Path(f"/proc/{found[0]}/comm").read_bytes(), b"a" * 14 + b"\xc3\n")
 
 
 class GameIdTest(unittest.TestCase):
@@ -355,7 +392,8 @@ class ScreenTest(unittest.TestCase):
         self.clock = Clock()
 
     def daemon(self, run):
-        return hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=run, now=self.clock)
+        return hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=run, now=self.clock,
+                         uptime=self.clock)
 
     def screens(self, run):
         return [p for t, p in run.published() if t == "batocera/test/screen"]
@@ -439,7 +477,7 @@ class LiveTest(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
         self.run = ScreenRecorder()
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock)
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=self.clock)
 
     def lives(self):
         return [p for t, p in self.run.published() if t == "batocera/test/live"]
@@ -507,7 +545,8 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(self.lives(), [b"\xff\xd8menu", b"\xff\xd8menu"])
 
     def test_screenshots_off_means_no_live(self):
-        d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock, screen_every=0)
+        d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=self.clock,
+                      screen_every=0)
         d.on_mqtt("batocera/test/watch live")
         self.assertNotIn("live", d.timers)
 
@@ -547,7 +586,8 @@ class SayTest(unittest.TestCase):
 
     def setUp(self):
         self.run = Recorder()
-        self.d = hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=self.run, now=Clock())
+        self.d = hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=self.run, now=Clock(),
+                           uptime=Clock())
         self.players = Players()
         self.addCleanup(self.hush)
 
@@ -770,7 +810,7 @@ class MicCase(TempDirTest):
         self.addCleanup(self.readers.close)
 
     def daemon(self):
-        return hb.Daemon("batocera/test", {}, run=self.run, now=self.clock, hidraw=self.hidraw,
+        return hb.Daemon("batocera/test", {}, run=self.run, now=self.clock, uptime=self.clock, hidraw=self.hidraw,
                          mute_param=self.param, mute_kept=self.kept, proc=self.proc, dev=self.dev)
 
     def node(self, n):
@@ -807,10 +847,23 @@ class MicCase(TempDirTest):
         self.assertEqual(self.state_of(), "listening")
         return self.readers.started[-1][0]
 
+    def hear(self, db, pad=GREY, times=1):
+        """A second of the pad's reader at db dBFS RMS, times over."""
+        for _ in range(times):
+            self.clock.t += 1
+            self.d.on_mic((pad, self.d.readers[pad][0], f"{db:.1f} -3.0 99 0 0 0"))
+
+    def yells(self):
+        return [p for t, p in self.run.published() if t == "batocera/test/yell"]
+
 
 class MicTest(MicCase):
     """The pads Home Assistant names listen, one mic.py each, while the
     driver is proven to ignore their microphone and nobody else reads them."""
+
+    def setUp(self):
+        super().setUp()
+        self.d.now = Clock()  # the time of day stands still: nothing here goes by it
 
     def test_subscribes_to_mic(self):
         with mock.patch.object(hb.subprocess, "Popen") as popen:
@@ -1282,15 +1335,6 @@ class YellTest(MicCase):
         self.listen()
         self.d.spawn_overlay = Overlays()
 
-    def hear(self, db, pad=GREY, times=1):
-        """A second of the pad's reader at db dBFS RMS, times over."""
-        for _ in range(times):
-            self.clock.t += 1
-            self.d.on_mic((pad, self.d.readers[pad][0], f"{db:.1f} -3.0 99 0 0 0"))
-
-    def yells(self):
-        return [p for t, p in self.run.published() if t == "batocera/test/yell"]
-
     def test_sustained_yelling_is_a_yell(self):
         self.hear(-15, times=7)
         self.assertEqual(self.yells(), [])
@@ -1330,6 +1374,18 @@ class YellTest(MicCase):
             self.hear(-15, times=7)                # t0 + 30 … t0 + 36: a new window fills
             self.assertEqual(len(self.yells()), 1)
             self.hear(-15)                         # its eighth second
+        self.assertEqual(len(self.yells()), 2)
+
+    def test_the_time_of_day_is_only_told(self):
+        day = self.d.now = Clock(self.clock.t - 3600)
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+            self.assertEqual(json.loads(self.yells()[0])["at"], hb.iso(day.t))
+            day.t += 7200                          # set meanwhile
+            self.hear(-15, times=29 + 7)           # deaf, then a window that fills
+            self.assertEqual(len(self.yells()), 1)
+            day.t -= 7200
+            self.hear(-15)
         self.assertEqual(len(self.yells()), 2)
 
     def test_a_single_shout_is_not(self):
@@ -1476,7 +1532,7 @@ class YellTest(MicCase):
             self.hear(-15, times=8)
         self.assertEqual(len(self.yells()), 1)
         self.assertEqual([line for line in logs.output if line.startswith("WARNING")],
-                         ["WARNING:ha-batocera:triangle: no overlay.py"])
+                         ["WARNING:ha-batocera:overlay: no overlay.py"])
         overlays.fail = None
         with self.assertLogs(hb.log, "INFO"):
             self.hear(-15, times=29 + 8)           # deaf, then the next yell
@@ -1486,7 +1542,7 @@ class YellTest(MicCase):
         overlay.poll.return_value = 1
         with self.assertLogs(hb.log, "WARNING") as logs:
             self.d.tick()
-        self.assertEqual(logs.output, ["WARNING:ha-batocera:triangle: rc 1 overlay: no compositor"])
+        self.assertEqual(logs.output, ["WARNING:ha-batocera:overlay: rc 1 overlay: no compositor"])
         overlay.stdin.close.assert_called_once()
         with self.assertLogs(hb.log, "INFO"):
             self.hear(-15, times=29 + 8)
@@ -1507,7 +1563,7 @@ class YellTest(MicCase):
         with self.assertLogs(hb.log, "INFO") as logs:
             self.hear(-15, times=8)
         self.assertEqual(len(self.yells()), 1)
-        self.assertIn("WARNING:ha-batocera:triangle: the overlay reads no more", logs.output)
+        self.assertIn("WARNING:ha-batocera:overlay: it reads no more", logs.output)
 
     def test_the_overlay_is_overlay_py_on_the_compositor(self):
         self.assertTrue(hb.OVERLAY.is_file())
@@ -1533,7 +1589,7 @@ class YellTest(MicCase):
         with self.assertLogs(hb.log, "WARNING") as logs:
             self.d.tick()
         self.assertRegex(logs.output[0],
-                         r"^WARNING:ha-batocera:triangle: rc 1 overlay: .*No such file or directory")
+                         r"^WARNING:ha-batocera:overlay: rc 1 overlay: .*No such file or directory")
         self.assertIsNone(self.d.overlay)
 
     def test_leaving_ends_the_overlay(self):
@@ -1553,6 +1609,467 @@ class YellTest(MicCase):
         self.assertFalse(path.exists())  # a box that never listens has no such file
         handler.emit(hb.mic_log.makeRecord("ha-batocera.mic", 20, "", 0, "a level", (), None))
         self.assertTrue(path.read_text().endswith(" a level\n"))
+
+
+class FreezeTest(MicCase):
+    """Home Assistant asks for a freeze: the launcher of the running game
+    and every process under it stopped, the countdown drawn, no launch; then
+    all of it undone, however the freeze ends. The game is a real tree."""
+
+    ROM = "/userdata/roms/megadrive/Sonic.zip"
+    OK = {"id": "0123abcd", "ok": True}
+
+    def setUp(self):
+        super().setUp()
+        self.es = FakeEs()
+        self.addCleanup(self.es.close)
+        self.d.es, self.d.settings = hb.EsApi(self.es.url), dict
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.refresh_catalog()
+        self.run.calls.clear()
+        self.overlay = self.d.spawn_overlay = Overlays()
+        self.addCleanup(lambda: self.d.release())  # a freeze the test left: its guard ends
+        self.t0 = self.clock.t
+
+    def launcher(self, script="sh -c 'sleep 300 & wait' & sleep 300 & wait", tree=3):
+        """A launcher and its game, that many processes under it, in a
+        session of their own: killed whole at the test's end, stopped or not."""
+        launcher = subprocess.Popen(["sh", "-c", script], stdin=subprocess.PIPE,
+                                    start_new_session=True)
+
+        def end():
+            self.kill(launcher)
+            launcher.stdin.close()
+        self.addCleanup(end)
+        self.until(lambda: len(hb.descendants(launcher.pid)) == tree)
+        return launcher
+
+    @staticmethod
+    def kill(launcher):
+        try:
+            os.killpg(launcher.pid, signal.SIGKILL)
+        except ProcessLookupError:  # already
+            pass
+        launcher.wait()
+
+    def play(self, launcher):
+        """The hook says the launcher started a game: tree() of it."""
+        self.d.on_line(f"gameStart\t{launcher.pid}\tmegadrive\tlibretro\tgenesisplusgx\t{self.ROM}")
+        return self.tree(launcher)
+
+    @staticmethod
+    def tree(launcher):
+        """The launcher and every process under it."""
+        return [launcher.pid, *hb.descendants(launcher.pid)]
+
+    def quit(self, launcher):
+        self.d.on_line(f"gameStop\t{launcher.pid}\tmegadrive\tlibretro\tgenesisplusgx\t{self.ROM}")
+
+    def until(self, what, timeout=5):
+        deadline = time.monotonic() + timeout
+        while not what():
+            if time.monotonic() > deadline:
+                self.fail("timed out")
+            time.sleep(0.01)
+
+    @staticmethod
+    def stopped(pids):
+        """Those of the processes that are stopped."""
+        found = []
+        for pid in pids:
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_bytes()
+            except OSError:  # gone
+                continue
+            if stat.rsplit(b")", 1)[1].split()[0] == b"T":
+                found.append(pid)
+        return found
+
+    def all_stop(self, tree):
+        self.assertTrue(tree)
+        self.until(lambda: self.stopped(tree) == tree)  # a signal takes a moment
+
+    def answers(self):
+        return [json.loads(p) for t, p in self.run.published() if t == "batocera/test/resp/0123abcd"]
+
+    def request(self, op, **fields):
+        self.d.on_mqtt("batocera/test/req " + json.dumps({"id": "0123abcd", "op": op, **fields}))
+        return self.answers()[-1]
+
+    def launch(self):
+        return self.request("launch", game=hb.game_id(self.ROM))
+
+    def frozen(self):
+        """What `frozen` said, in order; None: cleared."""
+        return [p and json.loads(p) for t, p in self.run.published() if t == "batocera/test/frozen"]
+
+    def session(self):
+        """The last last_session."""
+        return [json.loads(p) for t, p in self.run.published() if t == "batocera/test/last_session"][-1]
+
+    def after(self, seconds):
+        """So long after the test's start, as the topics say it."""
+        return hb.iso(self.t0 + seconds)
+
+    def test_a_freeze_stops_the_tree_and_the_launcher(self):
+        launcher = self.launcher()
+        tree = self.play(launcher)
+        self.assertEqual(self.request("freeze", seconds=60),
+                         {**self.OK, "until": self.after(60), "game": True})
+        self.assertEqual((len(tree), tree[0]), (4, launcher.pid))
+        self.all_stop(tree)
+        self.assertEqual(self.frozen(), [
+            None, {"until": self.after(60), "session": [[self.after(0), self.after(60)]]}])
+        self.assertIn("-r", [cmd for cmd, _ in self.run.calls if "batocera/test/frozen" in cmd][-1])
+        self.assertEqual(self.overlay.written, [b"freeze 60\n"])
+
+    def test_a_freeze_while_a_game_starts(self):
+        launcher = self.launcher("read -r _; sleep 300 & wait", tree=0)  # no emulator yet
+        self.play(launcher)
+        self.assertIs(self.request("freeze", seconds=60)["game"], True)
+        self.all_stop([launcher.pid])
+        self.assertEqual(self.frozen()[-1]["session"], [[self.after(0), self.after(60)]])
+        launcher.stdin.write(b"\n")  # it would start it now
+        launcher.stdin.flush()
+        time.sleep(0.5)
+        self.assertEqual(hb.descendants(launcher.pid), [])
+        self.step(60)
+        self.until(lambda: len(hb.descendants(launcher.pid)) == 1)
+        self.assertEqual(self.stopped(self.tree(launcher)), [])
+
+    def test_a_child_born_meanwhile_is_stopped(self):
+        launcher = self.launcher("sh -c 'read -r _; sleep 300 & wait'; :", tree=1)
+        self.play(launcher)
+        look, looks = hb.descendants, []
+
+        def late(pid):
+            looks.append(look(pid))
+            if len(looks) == 1:  # the game, seen but not stopped yet, starts another process
+                launcher.stdin.write(b"\n")
+                launcher.stdin.flush()
+                self.until(lambda: len(look(pid)) == 2)
+            return looks[-1]
+        with mock.patch.object(hb, "descendants", late):
+            self.request("freeze", seconds=60)
+        tree = self.tree(launcher)
+        self.assertEqual(len(tree), 3)
+        self.all_stop(tree)
+        self.request("thaw")
+        self.assertEqual(self.stopped(tree), [])
+
+    def test_the_box_thaws_by_itself(self):
+        tree = self.play(self.launcher())
+        self.request("freeze", seconds=60)
+        self.step(59)
+        self.all_stop(tree)
+        self.step(1)
+        self.assertEqual(self.stopped(tree), [])
+        self.assertEqual(self.frozen()[-1], {"until": None, "session": [[self.after(0), self.after(60)]]})
+        self.assertEqual(self.overlay.written, [b"freeze 60\n", b"clear\n"])
+        self.assertFalse(self.d.is_locked())
+
+    def test_the_time_of_day_set_during_a_freeze(self):
+        """The game waits as long as it was asked to, and the box thaws it."""
+        for step in (-3600, 3600):
+            launcher = self.launcher()
+            tree = self.play(launcher)
+            day = self.d.now = Clock(self.t0)
+            self.assertEqual(self.request("freeze", seconds=60)["until"], self.after(60))
+            self.all_stop(tree)
+            day.t += step
+            self.step(59)
+            self.all_stop(tree)
+            self.assertTrue(self.d.is_locked(), step)
+            self.step(1)
+            self.assertEqual(self.stopped(tree), [], step)
+            self.assertIsNone(self.frozen()[-1]["until"])
+            self.quit(launcher)
+
+    def test_thaw_on_request(self):
+        tree = self.play(self.launcher())
+        self.request("freeze", seconds=60)
+        self.all_stop(tree)
+        self.step(20)
+        self.assertEqual(self.request("thaw"), self.OK)
+        self.assertEqual(self.stopped(tree), [])
+        self.assertEqual(self.frozen()[-1], {"until": None, "session": [[self.after(0), self.after(20)]]})
+        self.run.calls.clear()
+        self.assertEqual(self.request("thaw"), self.OK)  # nothing is frozen
+        self.step(60)                                    # nor does the timer thaw again
+        self.assertEqual(self.frozen(), [])
+        self.assertEqual(self.overlay.written, [b"freeze 60\n", b"clear\n"])
+
+    def test_a_freeze_while_frozen_is_refused(self):
+        tree = self.play(self.launcher())
+        self.request("freeze", seconds=60)
+        self.step(10)
+        self.assertEqual(self.request("freeze", seconds=300), {**self.OK, "ok": False, "error": "frozen"})
+        self.assertEqual(self.frozen()[-1]["until"], self.after(60))
+        self.assertEqual(self.overlay.written, [b"freeze 60\n"])
+        self.all_stop(tree)
+        self.step(50)
+        self.assertEqual(self.stopped(tree), [])
+        self.assertIsNone(self.frozen()[-1]["until"])
+
+    def test_a_freeze_while_shutting_down_is_refused(self):
+        self.d.shutting_down = {"rid": None, "until": self.t0 + 60}
+        self.assertEqual(self.request("freeze", seconds=60)["error"], "shutting_down")
+        self.assertIsNone(self.d.frozen_until)
+
+    def test_seconds_are_checked(self):
+        tree = self.play(self.launcher())
+        for fields in ({"seconds": 0}, {"seconds": 3601}, {"seconds": "60"}, {"seconds": True},
+                       {"seconds": 1.5}, {"seconds": None}, {}):
+            self.assertEqual(self.request("freeze", **fields)["error"], "bad_request", fields)
+        self.assertEqual((self.stopped(tree), self.frozen(), self.overlay.written), ([], [None], []))
+        for seconds in (1, 3600):
+            self.assertEqual(self.request("freeze", seconds=seconds)["until"], self.after(seconds))
+            self.request("thaw")
+
+    def test_no_game(self):
+        self.assertEqual(self.request("freeze", seconds=60),
+                         {**self.OK, "until": self.after(60), "game": False})
+        self.assertEqual(self.overlay.written, [b"freeze 60\n"])
+        self.assertEqual(self.frozen(), [{"until": self.after(60), "session": []}])
+        self.assertEqual(self.launch()["error"], "locked")
+        launcher = self.launcher()  # a game started from EmulationStation meanwhile
+        with mock.patch.object(hb.Daemon, "stop") as stop:
+            self.play(launcher)
+        stop.assert_called_once()
+        self.quit(launcher)
+        self.assertEqual(self.session()["frozen"], [])
+        self.assertEqual(self.frozen()[-1], {"until": self.after(60), "session": []})
+        self.step(60)
+        self.assertIsNone(self.frozen()[-1])
+        self.assertEqual(self.launch(), self.OK)
+        self.assertEqual(self.es.launched, [self.ROM])
+
+    def test_a_freeze_refuses_a_launch_that_waits(self):
+        self.es.running = SYNTHETIC["games"]["megadrive"][3]
+        self.d.on_mqtt("batocera/test/req " + json.dumps(
+            {"id": "0123abcd", "op": "launch", "game": hb.game_id(self.ROM)}))
+        self.assertEqual(self.answers(), [])
+        self.d.freeze(60)
+        self.es.running = None
+        self.step(hb.LAUNCH_POLL)
+        self.assertEqual([answer["error"] for answer in self.answers()], ["locked"])
+        self.assertEqual(self.es.launched, [])
+
+    def holder_of(self, launcher, hold):
+        """A daemon in a process of its own, which holds the game with the
+        statements of hold; killed at the test's end."""
+        script = ("import sys, time\n"
+                  "sys.path.insert(0, sys.argv[1])\n"
+                  "import ha_batocera as hb\n"
+                  "pid = int(sys.argv[2])\n"
+                  "d = hb.Daemon('batocera/test', {})\n"
+                  "d.game = {'pid': pid, 'starttime': hb.starttime(pid), 'frozen': []}\n" + hold)
+        daemon = subprocess.Popen([sys.executable, "-c", script, str(DAEMON), str(launcher.pid)],
+                                  stdout=subprocess.PIPE)
+        self.addCleanup(daemon.stdout.close)
+        self.addCleanup(daemon.wait)
+        self.addCleanup(daemon.kill)
+        return daemon
+
+    def test_the_daemon_killed_continues_the_game(self):
+        launcher = self.launcher()
+        tree = self.tree(launcher)
+        daemon = self.holder_of(launcher, "print(d.hold(), flush=True)\ntime.sleep(300)\n")
+        self.assertEqual(daemon.stdout.readline(), b"True\n")
+        self.all_stop(tree)
+        daemon.kill()
+        self.until(lambda: not self.stopped(tree))
+
+    def test_the_daemon_killed_while_it_stops_the_game(self):
+        launcher = self.launcher()
+        tree = self.tree(launcher)
+        daemon = self.holder_of(launcher, (
+            "send, sent = hb.send_signal, []\n"
+            "def slow(pids, sig):\n"
+            "    send(pids, sig)\n"
+            "    sent.append(pids)\n"
+            "    if len(sent) == 2:\n"  # the launcher, then all of the game: hold() does no more after this
+            "        print('sent', flush=True)\n"
+            "        time.sleep(300)\n"
+            "hb.send_signal = slow\n"
+            "d.hold()\n"))
+        self.assertEqual(daemon.stdout.readline(), b"sent\n")
+        self.all_stop(tree)
+        daemon.kill()
+        self.until(lambda: not self.stopped(tree))
+
+    def test_no_guard_no_freeze(self):
+        launcher = self.launcher()
+        tree = self.play(launcher)
+        broken = mock.Mock()  # a guard that ends once it was told of the launcher
+        broken.stdin.write.side_effect = [None, BrokenPipeError(32, "Broken pipe")]
+        for popen in ({"side_effect": OSError("no sh")}, {"return_value": broken}):
+            with (mock.patch.object(hb.subprocess, "Popen", **popen), self.assertLogs(hb.log, "WARNING"),
+                  mock.patch.object(hb, "descendants", return_value=tree[1:])):
+                self.assertEqual(self.request("freeze", seconds=60)["error"], "failed", popen)
+            time.sleep(0.1)  # a signal on its way would be there
+            self.assertEqual(self.stopped(tree), [])
+            self.assertEqual((self.d.frozen_until, self.d.held), (None, None))
+            self.assertEqual((self.frozen(), self.overlay.written), ([None], []))
+        self.assertTrue(self.request("freeze", seconds=60)["ok"])
+
+    def test_stop_continues_the_game_first(self):
+        launcher = self.launcher()
+        tree = self.play(launcher)
+        self.request("freeze", seconds=60)
+        self.all_stop(tree)
+        self.step(10)
+        found, run = [], self.run
+
+        def emukill(cmd, input=None, **kwargs):
+            if cmd[0] == "batocera-es-swissknife":
+                found.append(self.stopped(tree))
+                self.kill(launcher)
+            return run(cmd, input, **kwargs)
+        self.d.run = emukill
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.on_mqtt("batocera/test/cmd stop")
+        self.assertEqual(found, [[]])
+        self.quit(launcher)
+        self.assertEqual(self.session()["frozen"], [[self.after(0), self.after(10)]])
+        self.assertEqual(self.frozen()[-1], {"until": self.after(60), "session": []})
+        self.assertEqual(self.launch()["error"], "locked")
+        self.assertEqual(self.overlay.written, [b"freeze 60\n"])
+        self.step(50)
+        self.assertIsNone(self.frozen()[-1])
+        self.assertEqual(self.overlay.written, [b"freeze 60\n", b"clear\n"])
+        self.assertEqual(self.launch(), self.OK)
+
+    def test_a_game_that_dies_frozen(self):
+        launcher = self.launcher()
+        tree = self.play(launcher)
+        self.request("freeze", seconds=60)
+        self.all_stop(tree)
+        self.step(10)
+        launcher.kill()  # its game is left behind, stopped
+        launcher.wait()
+        self.d.tick()
+        self.assertEqual(self.stopped(tree), [])
+        self.assertEqual((self.session()["ended_at"], self.session()["frozen"]),
+                         (self.after(10), [[self.after(0), self.after(10)]]))
+        self.assertEqual(self.frozen()[-1], {"until": self.after(60), "session": []})
+        self.assertEqual(self.launch()["error"], "locked")
+        self.step(50)
+        self.assertIsNone(self.frozen()[-1])
+
+    def test_last_session_has_the_intervals(self):
+        launcher = self.launcher()
+        self.play(launcher)
+        self.request("freeze", seconds=60)
+        self.step(60)
+        self.step(40)
+        self.request("freeze", seconds=30)
+        first, second = [self.after(0), self.after(60)], [self.after(100), self.after(130)]
+        self.assertEqual(self.frozen()[-1], {"until": self.after(130), "session": [first, second]})
+        self.step(10)
+        self.request("thaw")
+        self.step(5)
+        self.quit(launcher)
+        self.assertEqual(self.session()["frozen"], [first, [self.after(100), self.after(110)]])
+        self.assertEqual(self.session()["seconds"], 115)  # the whole session, as ever
+        self.assertIsNone(self.frozen()[-1])
+        self.play(launcher)  # another session, never frozen
+        self.assertIsNone(self.frozen()[-1])
+        self.quit(launcher)
+        self.assertEqual(self.session()["frozen"], [])
+
+    def test_pause_is_refused_while_frozen(self):
+        self.play(self.launcher())
+        self.request("freeze", seconds=60)
+        self.assertEqual(self.request("pause", paused=True)["error"], "frozen")
+        self.assertNotIn("hotkeygen", [cmd[0] for cmd, _ in self.run.calls])
+        self.request("thaw")
+        self.assertEqual(self.request("pause", paused=True), {**self.OK, "paused": True})
+
+    def test_nothing_is_heard_while_frozen(self):
+        self.listen()
+        self.hear(-15, times=7)
+        self.request("freeze", seconds=60)
+        self.hear(-15, times=12)
+        self.assertEqual((self.yells(), self.d.windows), ([], {}))
+        self.request("thaw")
+        self.hear(-15, times=7)
+        self.assertEqual(self.yells(), [])  # the windows restart empty
+        self.hear(-15)
+        self.assertEqual(len(self.yells()), 1)
+
+    def test_a_box_that_cannot_draw_freezes_anyway(self):
+        self.overlay.fail = OSError("no overlay.py")
+        tree = self.play(self.launcher())
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.assertTrue(self.request("freeze", seconds=60)["game"])
+        self.assertEqual(logs.output, ["WARNING:ha-batocera:overlay: no overlay.py"])
+        self.all_stop(tree)
+        self.overlay.fail = None
+        self.step(60)
+        self.assertEqual(self.stopped(tree), [])
+        self.assertEqual(self.overlay.started, [])  # nothing to clear: none is started for it
+
+    def test_an_overlay_the_compositor_closed_starts_again(self):
+        """As when the TV goes off and on: it ends with status 0."""
+        self.play(self.launcher())
+        self.request("freeze", seconds=60)
+        self.step(10)
+        self.overlay.started[0][0].poll.return_value = 0
+        self.d.tick()
+        self.d.tick()  # the second one runs
+        self.assertEqual(self.overlay.written, [b"freeze 60\n", b"freeze 50\n"])
+        self.step(50)
+        self.overlay.started[1][0].poll.return_value = 0
+        self.d.tick()
+        self.assertEqual(self.overlay.written, [b"freeze 60\n", b"freeze 50\n", b"clear\n"])
+        self.assertEqual(len(self.overlay.started), 2)
+
+    def test_an_overlay_that_failed_does_not(self):
+        tree = self.play(self.launcher())
+        self.request("freeze", seconds=60)
+        self.step(10)
+        overlay, errors = self.overlay.started[0]
+        errors.write(b"overlay: no compositor\n")
+        overlay.poll.return_value = 1
+        with self.assertLogs(hb.log, "WARNING") as logs:
+            self.d.tick()
+            self.d.tick()
+        self.assertEqual(logs.output, ["WARNING:ha-batocera:overlay: rc 1 overlay: no compositor"])
+        self.assertEqual(self.overlay.written, [b"freeze 60\n"])
+        self.all_stop(tree)
+
+    def leave(self):
+        """serve(), which ends at once."""
+        sub = FakeSub()
+        self.d.spawn_sub = lambda: sub
+        self.d.inbox.put((None, Stop()))
+        try:
+            with mock.patch.object(hb, "running_launcher", return_value=None):
+                self.d.serve(self.tmp / "events.fifo")
+        finally:
+            while self.d.inbox.get(timeout=5)[1] is not None:  # None: its reader is done with the pipe
+                pass
+            sub.stdout.close()
+
+    def test_leaving_thaws(self):
+        tree = self.play(self.launcher())
+        self.request("freeze", seconds=60)
+        self.all_stop(tree)
+        self.step(10)
+        self.assertRaises(Stop, self.leave)
+        self.assertEqual(self.stopped(tree), [])
+        self.assertEqual(self.frozen()[-1], {"until": None, "session": [[self.after(0), self.after(10)]]})
+        self.assertEqual(self.overlay.written, [b"freeze 60\n", b"clear\n"])
+        self.assertEqual(self.run.published()[-1], ("batocera/test/availability", "offline"))
+
+    def test_leaving_goes_on_when_the_thaw_fails(self):
+        self.listen()
+        self.d.thaw = mock.Mock(side_effect=RuntimeError("a bug"))
+        with self.assertRaisesRegex(RuntimeError, "a bug"):
+            self.leave()
+        self.assertEqual(self.d.readers, {})
+        self.assertEqual(self.run.published()[-1], ("batocera/test/availability", "offline"))
 
 
 class CatalogTest(TempDirTest):
@@ -2043,7 +2560,7 @@ class CatalogDaemonTest(TempDirTest):
         self.clock = Clock()
         self.settings = {}
         # boot() looks for a mute button value a crash left: never the box's own.
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=self.clock,
                            es=hb.EsApi(self.fake.url), settings=lambda: self.settings,
                            mute_kept=self.tmp / "mute")
 
@@ -2335,7 +2852,7 @@ class CatalogDaemonTest(TempDirTest):
     def test_after_a_game_its_system_is_read_again(self):
         self.refresh()
         self.d.game = {"name": "Super Mario World", "system": "snes", "emulator": "libretro",
-                       "started": self.clock.t - 60, "id": "x"}
+                       "started": self.clock.t - 60, "id": "x", "frozen": []}
         with self.assertLogs(hb.log, "INFO"):
             self.d.end()
         self.clock.t += hb.CATALOG_AFTER_GAME
@@ -2355,7 +2872,7 @@ class RequestTest(unittest.TestCase):
         self.addCleanup(self.fake.close)
         self.run = FfmpegRecorder()
         self.clock = Clock()
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=self.clock,
                            es=hb.EsApi(self.fake.url), settings=dict)
         with self.assertLogs(hb.log, "INFO"):
             self.d.refresh_catalog()
@@ -2565,9 +3082,10 @@ class RequestTest(unittest.TestCase):
                          ["es_unreachable"])
 
     def play(self, hotkeys):
-        self.d.hotkeys = Path(self.tmp.name) / "hotkeygen.context"
+        context = Path(self.tmp.name) / "hotkeygen.context"
+        self.d.hotkeys = [context]
         if hotkeys is not None:
-            self.d.hotkeys.write_text(hotkeys)
+            context.write_text(hotkeys)
         with self.assertLogs(hb.log, "INFO"):
             self.d.on_line(self.start_line())
         self.clock.t += hb.PAUSABLE_AFTER
@@ -2582,6 +3100,9 @@ class RequestTest(unittest.TestCase):
             ('{"name": "retroarch", "keys": {"exit": ["KEY_LEFTCTRL", "KEY_C"], "pause": "KEY_P"}}', "ON"),
             ('{"name": "dolphin", "keys": {"exit": ["KEY_LEFTALT", "KEY_F4"]}}', "OFF"),
             ('{"exit": "KEY_ESC", "pause": "KEY_P"}', "ON"),
+            ('{"context": {"name": "mame", "keys": {"pause": "KEY_P"}}, "include_common": true}', "ON"),
+            ('{"context": {"name": "citron", "keys": {"exit": "KEY_F4"}}, "include_common": false}', "OFF"),
+            ('{"context": null, "include_common": true}', None),
             ("not json", None),
             (None, None),  # no context file
         ]:
@@ -2797,7 +3318,7 @@ class FolderPictureTest(TempDirTest):
         self.fake.systems = SYNTHETIC["systems"][:1]
         self.fake.games = {"megadrive": games}
         self.run = FfmpegRecorder()
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(),
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=Clock(),
                            es=hb.EsApi(self.fake.url), rom_root=self.tmp / "roms",
                            settings=lambda: {"FolderViewMode": "always"})
         self.refresh()
@@ -2897,7 +3418,7 @@ class NetRecorder(Recorder):
 class NetworkTest(unittest.TestCase):
     def check(self, wake_on_lan=False, **net):
         self.run = NetRecorder(**net)
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(),
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=Clock(),
                            wake_on_lan=wake_on_lan)
         with self.assertLogs(hb.log, "INFO"):
             self.d.check_network()
@@ -2911,7 +3432,7 @@ class NetworkTest(unittest.TestCase):
             "interface": "eth0", "mac": "38:05:25:0a:0b:0c", "broadcast": "192.0.2.255",
             "wake_on": "g", "supports_wake_on": "pumbg"}])
         self.assertNotIn(["ethtool", "-s", "eth0", "wol", "g"], [c for c, _ in self.run.calls])
-        self.assertEqual(self.d.timers["network"][0], self.d.now() + hb.NETWORK_EVERY)
+        self.assertEqual(self.d.timers["network"][0], self.d.uptime() + hb.NETWORK_EVERY)
         self.run.calls.clear()
         self.d.check_network()
         self.assertEqual(self.reports(), [])  # retained: only when it changes
@@ -2947,10 +3468,10 @@ class NetworkTest(unittest.TestCase):
 
     def test_no_network_yet(self):
         self.run = NetRecorder(routes=[])
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock())
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=Clock())
         self.d.check_network()
         self.assertEqual(self.reports(), [])
-        self.assertEqual(self.d.timers["network"][0], self.d.now() + hb.NETWORK_RETRY)
+        self.assertEqual(self.d.timers["network"][0], self.d.uptime() + hb.NETWORK_RETRY)
 
     def test_what_cannot_be_told_is_empty(self):
         class Missing(Recorder):  # no ethtool, and ip says odd things
@@ -2963,7 +3484,7 @@ class NetworkTest(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, out.encode(), b"")
 
         self.run = Missing()
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock())
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=Clock())
         with self.assertLogs(hb.log, "INFO"):
             self.d.check_network()
         self.assertEqual(self.reports(), [{"interface": "eth0", "mac": "", "broadcast": "",
@@ -2976,7 +3497,8 @@ class DaemonTest(TempDirTest):
         super().setUp()
         self.run = Recorder()
         self.clock = Clock()
-        self.d = hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=self.run, now=self.clock)
+        self.d = hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=self.run, now=self.clock,
+                           uptime=self.clock)
         system = self.tmp / "roms" / "megadrive"
         system.mkdir(parents=True)
         (system / "gamelist.xml").write_text(GAMELIST)
@@ -3007,6 +3529,7 @@ class DaemonTest(TempDirTest):
                 ("batocera/test/cover", None),
                 ("batocera/test/pausable", None),  # not known yet
                 ("batocera/test/paused", "OFF"),
+                ("batocera/test/frozen", None),  # not so far
                 ("batocera/test/state", "playing"),
             ])
             self.run.calls.clear()
@@ -3019,12 +3542,12 @@ class DaemonTest(TempDirTest):
                          ["batocera/test/game", "batocera/test/game_id", "batocera/test/system",
                           "batocera/test/emulator", "batocera/test/started_at",
                           "batocera/test/cover", "batocera/test/pausable",
-                          "batocera/test/paused"])
+                          "batocera/test/paused", "batocera/test/frozen"])
         self.assertEqual(json.loads(published[0][1]), {
             "game": "Bare", "game_id": hb.game_id(self.rom), "system": "megadrive",
             "emulator": "libretro/genesisplusgx",
             "started_at": "2023-11-14T22:13:20+00:00", "ended_at": "2023-11-14T22:15:25+00:00",
-            "seconds": 125})
+            "seconds": 125, "frozen": []})
         self.assertIsNone(self.d.game)
 
     def test_emulator_without_core(self):
@@ -3047,12 +3570,12 @@ class DaemonTest(TempDirTest):
         self.assertIn("Bare never ended", "\n".join(logs.output))
         self.assertEqual(sum(t.endswith("/last_session") for t, _ in self.run.published()), 1)
 
-    def fake_launcher(self, *args):
-        """A process with emulatorlauncher's command line, as Batocera runs
+    def fake_launcher(self, *args, name="emulatorlauncher"):
+        """A process with the launcher's command line, as Batocera runs
         it. Popen returns once the exec has closed the child's close-on-exec
         descriptors, before the kernel has set the new program's command
         line, which reads empty meanwhile: it is waited for."""
-        script = self.tmp / "emulatorlauncher"
+        script = self.tmp / name
         script.write_text("import time\ntime.sleep(60)\n")
         launcher = subprocess.Popen([sys.executable, str(script), *args])
         self.addCleanup(launcher.wait)
@@ -3069,8 +3592,8 @@ class DaemonTest(TempDirTest):
         launcher = self.fake_launcher("-p1name", "DualSense Wireless Controller",
                                       "-system", "megadrive", "-rom", self.rom,
                                       "-gameinfoxml", "/tmp/game.xml")
-        self.d.hotkeys = self.tmp / "hotkeygen.context"
-        self.d.hotkeys.write_text('{"name": "retroarch", "keys": {"exit": "KEY_F4"}}')
+        self.d.hotkeys = [self.tmp / "hotkeygen.context"]
+        self.d.hotkeys[0].write_text('{"name": "retroarch", "keys": {"exit": "KEY_F4"}}')
         with self.assertLogs(hb.log, "INFO") as logs:
             self.d.adopt()
         self.assertIn(f"launcher {launcher.pid} was already running", "\n".join(logs.output))
@@ -3100,9 +3623,23 @@ class DaemonTest(TempDirTest):
         self.assertIn(("batocera/test/game", "Sonic & Knuckles"), published)
         self.assertIn(("batocera/test/game_id", hb.game_id(rom)), published)
 
+    def test_the_launcher_of_batocera_44(self):
+        Path(self.rom).with_name("gamelist.xml").write_text(
+            GAMELIST.replace("./Sonic.zip", "./Sonic.squashfs"))
+        rom = str(Path(self.rom).with_name("Sonic.squashfs"))
+        launcher = self.fake_launcher("-system", "megadrive", "-rom", rom, name="batocera-launch")
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.adopt()
+            self.assertEqual(self.d.game and (self.d.game["pid"], self.d.game["id"]),
+                             (launcher.pid, hb.game_id(rom)))
+            self.d.end()
+            self.d.on_line("\t".join(["gameStart", str(launcher.pid), "megadrive", "libretro",
+                                      "genesisplusgx", "/var/run/squashfs/Sonic/Sonic.md"]))
+        self.assertEqual(self.d.game["id"], hb.game_id(rom))
+
     def test_adopt_without_hotkeys_context(self):
         self.fake_launcher("-system", "megadrive", "-rom", self.rom)
-        self.d.hotkeys = self.tmp / "missing"
+        self.d.hotkeys = [self.tmp / "missing"]
         with self.assertLogs(hb.log, "INFO"):
             self.d.adopt()
         self.assertIn(("batocera/test/emulator", None), self.run.published())
@@ -3113,9 +3650,21 @@ class DaemonTest(TempDirTest):
         self.assertEqual(self.run.calls, [])
         self.assertIsNone(self.d.game)
 
+    def test_the_hotkeys_of_any_release(self):
+        self.assertEqual([str(path) for path in hb.HOTKEYS],
+                         ["/var/run/hotkeygen.state", "/var/run/hotkeygen.context"])
+        self.d.hotkeys = state, context = self.tmp / "hotkeygen.state", self.tmp / "hotkeygen.context"
+        self.assertEqual(hb.emulator_from(self.d.hotkeys_text()), "")  # no game, or no hotkeygen
+        context.write_text('{"name": "cemu", "keys": {"exit": "KEY_F4"}}')
+        self.assertEqual(hb.emulator_from(self.d.hotkeys_text()), "cemu")
+        context.unlink()
+        state.write_text('{"context": {"name": "citron", "keys": {}}, "include_common": true}')
+        self.assertEqual(hb.emulator_from(self.d.hotkeys_text()), "citron")
+
     def test_emulator_from(self):
         self.assertEqual(hb.emulator_from('{"name": "cemu", "keys": {}}'), "cemu")
-        for text in ("not json", "[1]", '{"keys": {}}', '{"name": 3}'):
+        for text in ("", "not json", "[1]", '{"keys": {}}', '{"name": 3}', '{"context": null}',
+                     '{"context": {"keys": {}}, "include_common": true}'):
             self.assertEqual(hb.emulator_from(text), "", text)
 
     def test_lost_launcher_ends_session(self):
@@ -3174,7 +3723,7 @@ class DaemonTest(TempDirTest):
         child = hb.descendants(launcher.pid)
         self.assertEqual(len(child), 2)
         self.pid = launcher.pid
-        self.d.now = time.time  # stop() waits in real time
+        self.d.uptime = hb.uptime  # stop() waits in real time
         with self.assertLogs(hb.log, "INFO") as logs, mock.patch.object(hb, "STOP_GRACE", 0.5):
             self.d.on_line(self.start_line())
             self.d.stop()
@@ -3260,7 +3809,7 @@ class ServeTest(TempDirTest):
         launcher = mock.patch.object(hb, "running_launcher", return_value=None)
         launcher.start()
         self.addCleanup(launcher.stop)
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=self.clock,
                            es=hb.EsApi(self.fake.url), settings=dict, screen_every=0,
                            hidraw=self.hidraw, mute_param=self.param, mute_kept=self.tmp / "mute",
                            proc=self.proc, dev=self.dev)

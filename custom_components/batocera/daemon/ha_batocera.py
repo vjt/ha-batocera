@@ -5,6 +5,7 @@ Assistant sends on the box's audio output.
 It also listens to how loud the pads Home Assistant names are, through
 mic.py: loudness only, never the audio. A room loud for long is a yell:
 published, and a warning triangle drawn on the screen by overlay.py.
+Asked to, it freezes the running game for a while, with a countdown over it.
 
 Standard library only. The broker is reached through the mosquitto_pub and
 mosquitto_sub binaries that Batocera ships; their options (host, port,
@@ -45,14 +46,18 @@ from typing import NamedTuple
 from urllib.parse import quote
 
 import mic  # the pads' reader, beside this file: the daemon sends its off report too
+from overlay import FREEZE_MAX
 
 HOME = Path(os.environ.get("HA_BATOCERA_HOME", "/userdata/system/ha-batocera"))
 FIFO = Path(os.environ.get("HA_BATOCERA_FIFO", "/var/run/ha-batocera.fifo"))
 ROMS = Path("/userdata/roms")
 ES_SETTINGS = Path("/userdata/system/configs/emulationstation/es_settings.cfg")
-# Batocera's hotkeygen (41 and later) keeps the hotkeys of the running
-# emulator here; 43 writes JSON. Later releases may move it to D-Bus.
-HOTKEYS = Path("/var/run/hotkeygen.context")
+# Where Batocera's hotkeygen (41 and later) keeps the hotkeys of the running
+# emulator: Batocera 44's file, there only while a game runs, then the one of
+# the releases before it.
+HOTKEYS = (Path("/var/run/hotkeygen.state"), Path("/var/run/hotkeygen.context"))
+# The program that runs a game: up to Batocera 43, and from 44 on.
+LAUNCHERS = ("emulatorlauncher", "batocera-launch")
 # hotkeygen's init script: S90hotkeygen up to Batocera 43, S30hotkeygen in 44.
 INIT_D = Path("/etc/init.d")
 
@@ -144,6 +149,10 @@ WINDOW_MAX = 60         # the most seconds of levels a yell is told by
 MIC_DEAF = 30           # seconds after a yell when no other is heard
 WARN_SECONDS = 6        # seconds the warning triangle stays on the screen
 MIC_LOG_MAX = 5 * 1024 * 1024  # bytes of levels in a file; two files, the older one .1
+# A frozen game's guard: it reads the pids of the processes about to be
+# stopped, one a line, and continues them once its stdin closes, as it does
+# however the daemon ends.
+GUARD = ["sh", "-c", 'while read -r pid; do set -- "$@" "$pid"; done; kill -CONT "$@" 2>/dev/null', "sh"]
 
 log = logging.getLogger("ha-batocera")
 # The levels, a line a second per pad that listens: for calibration, in a
@@ -196,6 +205,12 @@ def game_id(path):
     """
     path = os.path.normpath(path)
     return hashlib.md5(path.encode(), usedforsecurity=False).hexdigest()[:12]
+
+
+def uptime():
+    """Seconds since the box started, those asleep included. Nobody sets
+    it, as they do the time of day (NTP, after a wrong hardware clock)."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 def iso(ts):
@@ -279,17 +294,23 @@ def grab_screen(run=subprocess.run, env=None, width=SCREEN_WIDTH):
     return data
 
 
-def pausable_from(text):
-    """Whether hotkeygen's context maps a pause hotkey; None if unreadable.
-
-    The context is read as JSON, {"name": ..., "keys": {action: key...}},
-    or a bare {action: key...}. Not checked against a box yet.
-    """
+def hotkeys_context(text):
+    """The context hotkeygen keeps, {"name": ..., "keys": {action: key...}}
+    or a bare {action: key...}; None if unreadable. Batocera 44 puts it
+    under "context", beside "include_common"."""
     try:
         context = json.loads(text)
     except ValueError:
         return None
-    if not isinstance(context, dict):
+    if isinstance(context, dict):
+        context = context.get("context", context)
+    return context if isinstance(context, dict) else None
+
+
+def pausable_from(text):
+    """Whether hotkeygen's context maps a pause hotkey; None if unreadable."""
+    context = hotkeys_context(text)
+    if context is None:
         return None
     keys = context.get("keys", context)
     return "pause" in keys if isinstance(keys, dict) else None
@@ -300,11 +321,13 @@ def emulator_from(text):
 
     It is the emulator's own name: "retroarch" for every libretro core.
     """
-    try:
-        name = json.loads(text).get("name")
-    except (ValueError, AttributeError):
-        return ""
+    name = (hotkeys_context(text) or {}).get("name")
     return name if isinstance(name, str) else ""
+
+
+def spans(intervals):
+    """Intervals, [start, end] each, as the topics say them."""
+    return [[iso(start), iso(end)] for start, end in intervals]
 
 
 def on_off(value):
@@ -903,8 +926,8 @@ def started_at(pid):
 def launcher_args(pid):
     """(system, rom) from the command line of launcher pid, or None.
 
-    Read from emulatorlauncher's command line, "python emulatorlauncher
-    -system <system> -rom <rom> ...", not from a log that may be a launch old.
+    Read from the launcher's command line, "python <one of LAUNCHERS> -system
+    <system> -rom <rom> ...", not from a log that may be a launch old.
     The ROM is the path ES launched, even for a .squashfs game, which the
     launcher mounts and hands its scripts by the mount.
     """
@@ -912,7 +935,7 @@ def launcher_args(pid):
         argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
     except OSError:
         return None
-    if not any(Path(arg).name == "emulatorlauncher" for arg in argv[:2]):
+    if not any(Path(arg).name in LAUNCHERS for arg in argv[:2]):
         return None
     opts = dict(zip(argv, argv[1:]))  # each argument -> the one after it
     if opts.get("-system") and opts.get("-rom"):
@@ -947,12 +970,13 @@ def exit_text(rc, errors):
 
 
 def descendants(pid):
-    """All descendants of pid, deepest last."""
+    """All descendants of pid, deepest last. Read as bytes, as in
+    starttime(): the kernel cuts a name at 15 bytes, inside a character too."""
     children = {}
     for entry in Path("/proc").iterdir():
         if entry.name.isdigit():
             try:
-                ppid = int(entry.joinpath("stat").read_text().rsplit(")", 1)[1].split()[1])
+                ppid = int(entry.joinpath("stat").read_bytes().rsplit(b")", 1)[1].split()[1])
             except (OSError, IndexError, ValueError):
                 continue
             children.setdefault(ppid, []).append(int(entry.name))
@@ -962,6 +986,15 @@ def descendants(pid):
         found += kids
         queue += kids
     return found
+
+
+def send_signal(pids, signum):
+    """Send a signal to those of the processes that are still there."""
+    for pid in pids:
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
 
 
 # --- the pads' microphones ---------------------------------------------------
@@ -1167,7 +1200,7 @@ def mic_log_handler(daemon_log):
 
 
 class Daemon:
-    def __init__(self, base, env, run=subprocess.run, now=time.time, es=None,
+    def __init__(self, base, env, run=subprocess.run, now=time.time, uptime=uptime, es=None,
                  settings=es_settings, hotkeys=HOTKEYS, screen_every=SCREEN_EVERY,
                  es_alive=es_alive, shutdown_flag=SHUTDOWN_FLAG, wake_on_lan=False,
                  rom_root=ROMS, hidraw=HIDRAW, mute_param=MUTE_PARAM, mute_kept=MUTE_KEPT,
@@ -1175,7 +1208,8 @@ class Daemon:
         self.base = base
         self.env = env
         self.run = run
-        self.now = now
+        self.now = now        # the time of day: for what is told, never to wait by
+        self.uptime = uptime  # what every delay and deadline goes by
         self.es = es or EsApi()
         self.settings = settings
         self.hotkeys = hotkeys
@@ -1219,22 +1253,24 @@ class Daemon:
         self.muted = {}       # pad id -> whether its reader's last line said muted
         self.unheard = set()  # pads whose reader said a second without audio: warned once
         self.deaf_until = 0.0  # no yell is heard until then: one was
-        self.overlay = None   # the warning triangle: (overlay.py, its stderr file)
+        self.overlay = None   # the triangle or the countdown: (overlay.py, its stderr file)
         self.failed = {}      # pad id -> when its reader ended by itself
         self.opus = None      # whether mic.py decodes on this box, once asked
         self.driver_warned = False  # a refusal of the driver is in the log
         self.mic_sent = None  # the mic_state payload on the broker
+        self.frozen_until = None  # when the freeze ends; None: there is none
+        self.held = None      # the game's processes stopped: (their guard, their pids)
 
     # --- timers -----------------------------------------------------------
 
     def at(self, name, delay, function):
         """Run function in delay seconds, replacing the timer of that name."""
-        self.timers[name] = (self.now() + delay, function)
+        self.timers[name] = (self.uptime() + delay, function)
 
     def run_timers(self):
         for name, timer in sorted(self.timers.items(), key=lambda item: item[1][0]):
             # A timer that ran may have replaced or cancelled this one.
-            if timer[0] <= self.now() and self.timers.get(name) == timer:
+            if timer[0] <= self.uptime() and self.timers.get(name) == timer:
                 del self.timers[name]
                 timer[1]()
 
@@ -1243,7 +1279,7 @@ class Daemon:
         first = min((when for when, _ in self.timers.values()), default=None)
         if first is None:
             return CHECK_EVERY
-        return max(0.0, min(CHECK_EVERY, first - self.now()))
+        return max(0.0, min(CHECK_EVERY, first - self.uptime()))
 
     # --- MQTT out ---------------------------------------------------------
 
@@ -1275,6 +1311,7 @@ class Daemon:
             ("cover", g.get("cover") or b""),
             ("pausable", on_off(g.get("pausable"))),
             ("paused", on_off(g.get("paused")) if g else ""),
+            ("frozen", self.frozen_payload()),
         ]
         state = ("state", "playing" if g else "idle")
         # Details before "playing", "idle" before clearing them.
@@ -1358,8 +1395,8 @@ class Daemon:
             return
         if self.screen_every <= 0:  # screenshots are off in the settings
             return
-        watched = self.now() < self.live_until
-        self.live_until = self.now() + LIVE_LEASE
+        watched = self.uptime() < self.live_until
+        self.live_until = self.uptime() + LIVE_LEASE
         if not watched:
             self.live_sent = None  # a new viewer gets the first frame
             self.at("live", 0, self.live)
@@ -1368,7 +1405,7 @@ class Daemon:
         """While watched, a big frame every LIVE_EVERY s when the screen
         changed. Not retained: it is for whoever watches now. Failures are
         screen()'s to report."""
-        if self.now() >= self.live_until:
+        if self.uptime() >= self.live_until:
             return
         self.at("live", LIVE_EVERY, self.live)
         try:
@@ -1470,7 +1507,7 @@ class Daemon:
                 state = "off"
             elif holders.get(there.node, set()) - {reader[0].pid if reader else None}:
                 state = "busy"
-            elif not self.opus or (failed_at is not None and self.now() - failed_at < MIC_RETRY):
+            elif not self.opus or (failed_at is not None and self.uptime() - failed_at < MIC_RETRY):
                 state = "failed"
             elif reader and self.muted.get(pad):
                 state = "muted"
@@ -1540,7 +1577,7 @@ class Daemon:
             reader, errors = self.spawn_reader(node)
         except OSError as err:
             log.warning("reader of %s could not start: %s", pad, err)
-            self.failed[pad] = self.now()
+            self.failed[pad] = self.uptime()
             return False
         self.readers[pad] = (reader, errors)
         self.failed.pop(pad, None)
@@ -1574,10 +1611,10 @@ class Daemon:
         is heard: a line queued before end_reader comes after it, and is
         dropped. The level goes to mic_log, its muted to self.muted. A
         second without audio decoded, the pad not muted, is warned of once
-        per reader: its silence is no room's. While deaf, after a yell or
-        while a sentence plays, every window is emptied; else the RMS joins
-        the pad's window of the last `window` seconds, and `need` of them
-        above the threshold are a yell."""
+        per reader: its silence is no room's. While deaf, after a yell,
+        while a sentence plays or during a freeze, every window is emptied;
+        else the RMS joins the pad's window of the last `window` seconds,
+        and `need` of them above the threshold are a yell."""
         pad, reader, line = item
         if self.readers.get(pad, (None,))[0] is not reader:
             return
@@ -1591,7 +1628,7 @@ class Daemon:
             self.unheard.add(pad)
             log.warning("reader of %s: no audio decoded in a second, %d reports would not decode",
                         pad, level.failed)
-        if self.now() < self.deaf_until or self.saying:
+        if self.uptime() < self.deaf_until or self.saying or self.frozen_until is not None:
             self.windows.clear()
             return
         window = self.windows.setdefault(pad, deque(maxlen=self.mic["window"]))
@@ -1617,7 +1654,7 @@ class Daemon:
         _, errors = self.drop_reader(pad)
         log.warning("reader of %s ended: %s", pad, exit_text(reader.wait(), errors))
         self.turn_off_mic(pad, reader.args[-1])
-        self.failed[pad] = self.now()
+        self.failed[pad] = self.uptime()
         self.mic_scan()
 
     def end_reader(self, pad, why):
@@ -1672,27 +1709,34 @@ class Daemon:
             "threshold": self.mic["threshold"],
         }), retain=False)
         self.windows.clear()
-        self.deaf_until = self.now() + MIC_DEAF
+        self.deaf_until = self.uptime() + MIC_DEAF
         log.info("yell from %s: %s", pad, " ".join(f"{rms:.1f}" for rms in window))
 
     def warn(self, seconds):
-        """The warning triangle on the screen for that many seconds, by the
-        overlay, started when none runs. Nothing here waits for it: its
-        stdin never blocks, and a line it cannot take is dropped."""
+        """The warning triangle on the screen for that many seconds."""
+        self.draw(f"warn {seconds}")
+
+    def draw(self, line):
+        """A line for the overlay, started when none runs (but not to clear
+        a screen with nothing on it). Nothing here waits for it: its stdin
+        never blocks, and a line it cannot take is dropped."""
         self.overlaid()  # one that has ended is reaped: another starts
         if self.overlay is None:
+            if line == "clear":
+                return
             try:
                 self.overlay = self.spawn_overlay()
             except OSError as err:
-                log.warning("triangle: %s", err)
+                log.warning("overlay: %s", err)
                 return
         try:
-            sent = self.overlay[0].stdin.write(f"warn {seconds}\n".encode())
+            sent = self.overlay[0].stdin.write(f"{line}\n".encode())
         except OSError as err:  # it ended meanwhile: overlaid() tells how
-            log.warning("triangle: %s", err)
+            if line != "clear":
+                log.warning("overlay: %s", err)
             return
         if sent is None:  # its pipe is full: stuck before reading it
-            log.warning("triangle: the overlay reads no more")
+            log.warning("overlay: it reads no more")
 
     def spawn_overlay(self):
         """overlay.py on the compositor: its commands on a pipe that never
@@ -1709,15 +1753,17 @@ class Daemon:
         return overlay, errors
 
     def overlaid(self):
-        """Once the overlay is done: a failed one says why."""
+        """Once the overlay is done: a failed one says why. Whether one has
+        just ended without failing."""
         if not self.overlay or (rc := self.overlay[0].poll()) is None:
-            return
+            return False
         overlay, errors = self.overlay
         self.overlay = None
         overlay.stdin.close()
         ended = exit_text(rc, errors)
         if rc:
-            log.warning("triangle: %s", ended)
+            log.warning("overlay: %s", ended)
+        return rc == 0
 
     def mic_end(self):
         """The daemon leaving: every reader ended, the mute button's
@@ -1733,6 +1779,93 @@ class Daemon:
             for pad in state["pads"]:
                 pad["state"] = "off"
             self.publish_mic_state(state)
+
+    # --- the freeze ---------------------------------------------------------
+
+    def is_locked(self):
+        """Whether no game may start: Home Assistant's lock, or a freeze."""
+        return self.locked or self.frozen_until is not None
+
+    def freeze(self, seconds):
+        """Freeze the running game for that many seconds, with a countdown
+        over it, then thaw it: by the daemon's own timer, whatever becomes
+        of Home Assistant or the broker. Without a game there is only the
+        countdown, and the lock (is_locked). Whether a game was stopped.
+        Raises hold()'s OSError: then there is no freeze."""
+        stopped = self.hold()
+        now = self.now()
+        if stopped:
+            self.game["frozen"].append([now, now + seconds])
+        self.frozen_until = now + seconds
+        self.at("thaw", seconds, self.thaw)
+        self.draw(f"freeze {seconds}")  # first: a broker slow to answer delays no countdown
+        self.pub("frozen", self.frozen_payload())
+        log.info("frozen for %ds: %s", seconds, self.game["name"] if stopped else "no game")
+        return stopped
+
+    def thaw(self):
+        """End the freeze: at its time, on request, or when the daemon
+        leaves. Without one, nothing."""
+        self.release()
+        if self.frozen_until is None:
+            return
+        self.frozen_until = None
+        self.timers.pop("thaw", None)
+        self.draw("clear")
+        self.pub("frozen", self.frozen_payload())
+        log.info("thawed")
+
+    def hold(self):
+        """Stop the running game: its launcher first, which then starts
+        nothing more, not even the emulator of a game that was starting, and
+        every process under it. Looks until a look finds none it has not
+        stopped: those a process started before its own stop came are found
+        by the next one. Best effort for a process caught in the middle of a
+        fork: since Linux 4.19 the signal does not make the fork start over,
+        and the child, seen by no look when it comes that late, runs on.
+        Whether there was a game. The guard is there before the first stop
+        and is told of each process before it is stopped, so none is ever
+        left stopped by a daemon that ends, however it ends. Raises OSError
+        when the guard does not start, or ends meanwhile: nothing stays
+        stopped."""
+        if not self.game or not self.launcher_alive():
+            return False
+        guard = subprocess.Popen(GUARD, stdin=subprocess.PIPE, start_new_session=True, bufsize=0)
+        new, pids = [self.game["pid"]], []
+        self.held = guard, pids
+        try:
+            while new:
+                guard.stdin.write("".join(f"{pid}\n" for pid in new).encode())
+                pids += new
+                send_signal(new, signal.SIGSTOP)
+                new = [pid for pid in descendants(self.game["pid"]) if pid not in pids]
+        except OSError:
+            self.release()
+            raise
+        return True
+
+    def release(self):
+        """Continue what hold() stopped, and end the frozen interval it is
+        in. Without anything held, nothing."""
+        if not self.held:
+            return
+        guard, pids = self.held
+        send_signal(pids, signal.SIGCONT)
+        guard.stdin.close()
+        guard.wait()
+        if self.frozen_until is not None:
+            self.game["frozen"][-1][1] = self.now()
+        self.held = None
+
+    def frozen_payload(self):
+        """The freeze as the frozen topic says it: when it ends, null when
+        there is none, and the running session's frozen intervals, the open
+        one ending then. Empty when there is neither."""
+        session = self.game["frozen"] if self.game else []
+        if self.frozen_until is None and not session:
+            return ""
+        return json.dumps({"until": None if self.frozen_until is None else iso(self.frozen_until),
+                           "session": spans(session)})
 
     # --- requests -----------------------------------------------------------
 
@@ -1752,12 +1885,14 @@ class Daemon:
         op = req.get("op")
         handler = isinstance(op, str) and {
             "cover": self.req_cover,
+            "freeze": self.req_freeze,
             "info": self.req_info,
             "launch": self.req_launch,
             "pause": self.req_pause,
             "refresh": self.req_refresh,
             "search": self.req_search,
             "shutdown": self.req_shutdown,
+            "thaw": self.req_thaw,
         }.get(op)
         if not handler:
             log.warning("unknown request %.80r", payload)
@@ -1841,7 +1976,7 @@ class Daemon:
         rom = self.find_rom(req)
         if rom is None:
             return self.respond(rid, "unknown_game")
-        if self.locked:
+        if self.is_locked():
             log.info("locked: not launching %s", rom.path)
             return self.respond(rid, "locked")
         if self.shutting_down:
@@ -1851,12 +1986,12 @@ class Daemon:
         log.info("launch of %s requested", rom.path)
         if self.game:
             self.stop()
-        self.launching = {"rid": rid, "rom": rom, "until": self.now() + LAUNCH_IDLE_WAIT}
+        self.launching = {"rid": rid, "rom": rom, "until": self.uptime() + LAUNCH_IDLE_WAIT}
         self.launch_step()
 
     def launch_step(self):
         job = self.launching
-        if self.locked:  # the lock came while waiting
+        if self.is_locked():  # the lock, or a freeze, came while waiting
             self.launching = None
             return self.respond(job["rid"], "locked")
         try:
@@ -1872,9 +2007,9 @@ class Daemon:
                 self.launching = None
                 return self.respond(job["rid"], "es_unreachable")
             self.respond(job["rid"])
-            job.update(rid=None, until=self.now() + LAUNCH_START_WAIT)
+            job.update(rid=None, until=self.uptime() + LAUNCH_START_WAIT)
             self.at("launch", LAUNCH_START_WAIT, self.launch_timeout)
-        elif self.now() >= job["until"]:
+        elif self.uptime() >= job["until"]:
             log.warning("launch of %s: EmulationStation %s", job["rom"].path,
                         "is still busy" if running else "does not answer")
             self.launching = None
@@ -1894,6 +2029,8 @@ class Daemon:
             return self.respond(rid, "bad_request")
         if not self.game:
             return self.respond(rid, "not_playing")
+        if self.frozen_until is not None:  # the key would work at the thaw
+            return self.respond(rid, "frozen")
         if self.game["pausable"] is False:
             return self.respond(rid, "not_pausable")
         if self.game["paused"] != want:
@@ -1911,14 +2048,41 @@ class Daemon:
             self.pub("paused", on_off(want))
         self.respond(rid, paused=self.game["paused"])
 
+    def req_freeze(self, rid, req):
+        """Freeze the running game (freeze); no other freeze meanwhile."""
+        seconds = req.get("seconds")
+        if not bounded(seconds, 1, FREEZE_MAX, int):
+            return self.respond(rid, "bad_request")
+        if self.frozen_until is not None:
+            return self.respond(rid, "frozen")
+        if self.shutting_down:
+            return self.respond(rid, "shutting_down")
+        try:
+            stopped = self.freeze(seconds)
+        except OSError as err:
+            log.warning("freeze: %s", err)
+            return self.respond(rid, "failed")
+        self.respond(rid, until=iso(self.frozen_until), game=stopped)
+
+    def req_thaw(self, rid, req):
+        self.thaw()
+        self.respond(rid)
+
+    def hotkeys_text(self):
+        """What hotkeygen keeps of the running emulator, from the file this
+        release has; "" when there is none."""
+        for path in self.hotkeys:
+            try:
+                return path.read_text()
+            except OSError:
+                continue
+        return ""
+
     def check_pausable(self):
         """Read whether the running emulator has a pause hotkey."""
         if not self.game:
             return
-        try:
-            pausable = pausable_from(self.hotkeys.read_text())
-        except OSError:
-            pausable = None
+        pausable = pausable_from(self.hotkeys_text())
         self.game["pausable"] = pausable
         self.pub("pausable", on_off(pausable))
 
@@ -1951,7 +2115,7 @@ class Daemon:
             self.timers.pop("launch", None)
         if self.game:
             self.stop()
-        self.shutting_down = {"rid": rid, "until": self.now() + SHUTDOWN_IDLE_WAIT}
+        self.shutting_down = {"rid": rid, "until": self.uptime() + SHUTDOWN_IDLE_WAIT}
         self.shutdown_step()
 
     def shutdown_step(self):
@@ -1980,9 +2144,9 @@ class Daemon:
                 return self.respond(job["rid"],
                                     "es_unreachable" if isinstance(err, EsError) else "failed")
             self.respond(job["rid"])
-            job.update(rid=None, until=self.now() + ES_QUIT_WAIT)
+            job.update(rid=None, until=self.uptime() + ES_QUIT_WAIT)
             self.at("shutdown", SHUTDOWN_POLL, self.shutdown_wait)
-        elif self.now() >= job["until"]:
+        elif self.uptime() >= job["until"]:
             log.warning("shutdown: EmulationStation %s",
                         "is still busy" if running else "does not answer")
             self.shutting_down = None
@@ -1994,7 +2158,7 @@ class Daemon:
         """Power off once EmulationStation has saved and left; after
         ES_QUIT_WAIT, anyway: the box was asked to go off."""
         if self.es_alive():
-            if self.now() < self.shutting_down["until"]:
+            if self.uptime() < self.shutting_down["until"]:
                 return self.at("shutdown", SHUTDOWN_POLL, self.shutdown_wait)
             log.warning("EmulationStation still runs %ds after /quit: shutting down anyway",
                         ES_QUIT_WAIT)
@@ -2137,15 +2301,16 @@ class Daemon:
             "cover": make_cover(image, self.run) if image else None,
             "pausable": None,  # not known until the launcher sets the hotkeys
             "paused": False,
+            "frozen": [],      # its freezes, [start, end] each: the open one ends at frozen_until
         }
         log.info("playing %s (%s)", name, system)
         self.publish_game()
         if self.readers:  # an emulator may open a pad now: look at once
             self.mic_scan()
         self.at("pausable", PAUSABLE_AFTER, self.check_pausable)
-        if self.locked or self.shutting_down:
+        if self.is_locked() or self.shutting_down:
             # The hook cannot refuse a launch: its exit code is ignored.
-            log.info("%s: stopping %s", "locked" if self.locked else "shutting down", name)
+            log.info("%s: stopping %s", "locked" if self.is_locked() else "shutting down", name)
             self.stop()
 
     def adopt(self):
@@ -2160,14 +2325,12 @@ class Daemon:
         if not found:
             return
         pid, system, rom = found
-        try:
-            emulator = emulator_from(self.hotkeys.read_text())
-        except OSError:
-            emulator = ""
         log.info("launcher %d was already running", pid)
-        self.start(pid, system, emulator, "", rom, started=started_at(pid))
+        self.start(pid, system, emulator_from(self.hotkeys_text()), "", rom,
+                   started=started_at(pid))
 
     def end(self):
+        self.release()  # a freeze goes on without its game: until its end no other starts
         g, self.game = self.game, None
         ended = self.now()
         self.timers.pop("pausable", None)
@@ -2185,6 +2348,7 @@ class Daemon:
             "started_at": iso(g["started"]),
             "ended_at": iso(ended),
             "seconds": round(ended - g["started"]),
+            "frozen": spans(g["frozen"]),
         }))
         self.publish_game()
 
@@ -2193,9 +2357,11 @@ class Daemon:
         return st is not None and starttime(self.game["pid"]) == st
 
     def stop(self):
-        """Quit the running game the way the hotkey does, then force it."""
+        """Quit the running game the way the hotkey does, then force it. A
+        frozen one goes on first: stopped, it could not save and leave."""
         if not self.game:
             return
+        self.release()
         try:
             # Sends the emulator a clean exit (saves are written), waits 5 s,
             # then SIGKILLs the launcher's children.
@@ -2203,17 +2369,13 @@ class Daemon:
                      capture_output=True, timeout=60)
         except (OSError, subprocess.SubprocessError) as err:
             log.warning("emukill: %s", err)
-        deadline = self.now() + STOP_GRACE
-        while self.launcher_alive() and self.now() < deadline:
+        deadline = self.uptime() + STOP_GRACE
+        while self.launcher_alive() and self.uptime() < deadline:
             time.sleep(0.5)
         if self.launcher_alive():
             pid = self.game["pid"]
             log.warning("launcher %d still alive, killing its tree", pid)
-            for victim in [*reversed(descendants(pid)), pid]:
-                try:
-                    os.kill(victim, signal.SIGKILL)
-                except OSError:
-                    pass
+            send_signal([*reversed(descendants(pid)), pid], signal.SIGKILL)
         # emukill quits through "hotkeygen --send exit", which can leave the
         # exit keys (LEFTALT+F4) held on hotkeygen's keyboard: the next game
         # would then be closed as soon as it starts. Restarting hotkeygen
@@ -2271,7 +2433,11 @@ class Daemon:
             log.info("launcher %d is gone", self.game["pid"])
             self.end()
         self.said()
-        self.overlaid()
+        if self.overlaid() and self.frozen_until is not None:
+            # The compositor closed it, as it does when the TV goes off and
+            # on. One that failed would fail again: it is left alone.
+            if (left := self.timers["thaw"][0] - self.uptime()) > 0:
+                self.draw(f"freeze {left:g}")
 
     # --- main loop --------------------------------------------------------
 
@@ -2350,7 +2516,7 @@ class Daemon:
         self.boot()
         try:
             while True:
-                if sub is None and self.now() >= sub_at:
+                if sub is None and self.uptime() >= sub_at:
                     sub = self.spawn_sub()
                     threading.Thread(target=self.guarded, args=(self.read_sub, sub.stdout, pool),
                                      daemon=True).start()
@@ -2364,15 +2530,18 @@ class Daemon:
                     if line is None:  # only mosquitto_sub ends
                         log.warning("mosquitto_sub exited (rc %s), retrying in %ds",
                                     sub.wait(), SUB_RETRY)
-                        sub, sub_at = None, self.now() + SUB_RETRY
+                        sub, sub_at = None, self.uptime() + SUB_RETRY
                     else:
                         handler(line)
                 self.run_timers()
                 self.tick()
         finally:
             try:
-                self.mic_end()
-            finally:  # what mic_end() raises still leaves the box offline
+                try:
+                    self.thaw()
+                finally:
+                    self.mic_end()
+            finally:  # what either raises still leaves the box offline
                 self.stopping = True
                 if sub:
                     sub.terminate()
