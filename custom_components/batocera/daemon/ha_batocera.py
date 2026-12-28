@@ -1168,7 +1168,7 @@ def mic_config(payload):
 
 class Level(NamedTuple):
     """One second of a pad's microphone, as its reader tells it."""
-    rms: float          # dBFS; -inf: nothing heard
+    db: float           # dBFS; -inf: nothing heard
     peak: float         # dBFS
     frames: int         # audio reports decoded
     lost: int           # audio reports missed
@@ -1177,7 +1177,7 @@ class Level(NamedTuple):
 
 
 def mic_level(line):
-    """A reader's line, "<rms> <peak> <frames> <lost> <muted> <failed>"
+    """A reader's line, "<level> <peak> <frames> <lost> <muted> <failed>"
     (mic.py's Meter.line), as a Level; None when it is not one."""
     words = line.split()
     if len(words) != 6 or words[4] not in ("0", "1", "?"):
@@ -1617,7 +1617,7 @@ class Daemon:
         second without audio decoded, the pad not muted, is warned of once
         per reader: its silence is no room's. While deaf, after a yell,
         while a sentence plays or during a freeze, every window is emptied;
-        else the RMS joins the pad's window of the last `window` seconds,
+        else the level joins the pad's window of the last `window` seconds,
         and `need` of them above the threshold are a yell."""
         pad, reader, line = item
         if self.readers.get(pad, (None,))[0] is not reader:
@@ -1626,7 +1626,7 @@ class Daemon:
         if level is None:
             log.warning("reader of %s: not a level: %.80r", pad, line)
             return
-        mic_log.info("%s %.1f %.1f %d %d", pad, level.rms, level.peak, level.frames, level.lost)
+        mic_log.info("%s %.1f %.1f %d %d", pad, level.db, level.peak, level.frames, level.lost)
         self.muted[pad] = level.muted
         if level.frames == 0 and level.muted is not True and pad not in self.unheard:
             self.unheard.add(pad)
@@ -1636,8 +1636,8 @@ class Daemon:
             self.windows.clear()
             return
         window = self.windows.setdefault(pad, deque(maxlen=self.mic["window"]))
-        window.append(level.rms)
-        if sum(rms > self.mic["threshold"] for rms in window) >= self.mic["need"]:
+        window.append(level.db)
+        if sum(db > self.mic["threshold"] for db in window) >= self.mic["need"]:
             self.yell(pad)
 
     def drop_reader(self, pad):
@@ -1709,12 +1709,12 @@ class Daemon:
         self.pub("yell", json.dumps({
             "at": iso(at),
             "pad": pad,
-            "levels": [rms if math.isfinite(rms) else None for rms in window],  # null: silence
+            "levels": [db if math.isfinite(db) else None for db in window],  # null: silence
             "threshold": self.mic["threshold"],
         }), retain=False)
         self.windows.clear()
         self.deaf_until = self.uptime() + MIC_DEAF
-        log.info("yell from %s: %s", pad, " ".join(f"{rms:.1f}" for rms in window))
+        log.info("yell from %s: %s", pad, " ".join(f"{db:.1f}" for db in window))
 
     def warn(self, seconds):
         """The warning triangle on the screen for that many seconds."""
