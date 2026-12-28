@@ -27,7 +27,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - run: pip install -q pytest-homeassistant-custom-component asyncssh==2.24.0
+      # habluetooth 10 dropped recover_adapter, which the test plugin still patches
+      - run: pip install -q pytest-homeassistant-custom-component asyncssh==2.24.0 'habluetooth<10'
       - run: python -m pytest -p no:cacheprovider
 
   card:
