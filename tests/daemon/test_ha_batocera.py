@@ -1532,7 +1532,7 @@ class YellTest(MicCase):
             self.hear(-15, times=8)
         self.assertEqual(len(self.yells()), 1)
         self.assertEqual([line for line in logs.output if line.startswith("WARNING")],
-                         ["WARNING:ha-batocera:triangle: no overlay.py"])
+                         ["WARNING:ha-batocera:overlay: no overlay.py"])
         overlays.fail = None
         with self.assertLogs(hb.log, "INFO"):
             self.hear(-15, times=29 + 8)           # deaf, then the next yell
@@ -1542,7 +1542,7 @@ class YellTest(MicCase):
         overlay.poll.return_value = 1
         with self.assertLogs(hb.log, "WARNING") as logs:
             self.d.tick()
-        self.assertEqual(logs.output, ["WARNING:ha-batocera:triangle: rc 1 overlay: no compositor"])
+        self.assertEqual(logs.output, ["WARNING:ha-batocera:overlay: rc 1 overlay: no compositor"])
         overlay.stdin.close.assert_called_once()
         with self.assertLogs(hb.log, "INFO"):
             self.hear(-15, times=29 + 8)
@@ -1563,7 +1563,7 @@ class YellTest(MicCase):
         with self.assertLogs(hb.log, "INFO") as logs:
             self.hear(-15, times=8)
         self.assertEqual(len(self.yells()), 1)
-        self.assertIn("WARNING:ha-batocera:triangle: the overlay reads no more", logs.output)
+        self.assertIn("WARNING:ha-batocera:overlay: it reads no more", logs.output)
 
     def test_the_overlay_is_overlay_py_on_the_compositor(self):
         self.assertTrue(hb.OVERLAY.is_file())
@@ -1589,7 +1589,7 @@ class YellTest(MicCase):
         with self.assertLogs(hb.log, "WARNING") as logs:
             self.d.tick()
         self.assertRegex(logs.output[0],
-                         r"^WARNING:ha-batocera:triangle: rc 1 overlay: .*No such file or directory")
+                         r"^WARNING:ha-batocera:overlay: rc 1 overlay: .*No such file or directory")
         self.assertIsNone(self.d.overlay)
 
     def test_leaving_ends_the_overlay(self):

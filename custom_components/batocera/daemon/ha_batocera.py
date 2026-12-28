@@ -1698,15 +1698,15 @@ class Daemon:
             try:
                 self.overlay = self.spawn_overlay()
             except OSError as err:
-                log.warning("triangle: %s", err)
+                log.warning("overlay: %s", err)
                 return
         try:
             sent = self.overlay[0].stdin.write(f"warn {seconds}\n".encode())
         except OSError as err:  # it ended meanwhile: overlaid() tells how
-            log.warning("triangle: %s", err)
+            log.warning("overlay: %s", err)
             return
         if sent is None:  # its pipe is full: stuck before reading it
-            log.warning("triangle: the overlay reads no more")
+            log.warning("overlay: it reads no more")
 
     def spawn_overlay(self):
         """overlay.py on the compositor: its commands on a pipe that never
@@ -1731,7 +1731,7 @@ class Daemon:
         overlay.stdin.close()
         ended = exit_text(rc, errors)
         if rc:
-            log.warning("triangle: %s", ended)
+            log.warning("overlay: %s", ended)
 
     def mic_end(self):
         """The daemon leaving: every reader ended, the mute button's
