@@ -39,9 +39,9 @@ async def play(hass, minutes_ago=0, game="Sonic"):
     return started
 
 
-async def end(hass, started):
+async def end(hass, started, frozen=()):
     """In the daemon's order: last_session, then idle and the cleared details."""
-    fire(hass, "last_session", session(started, dt_util.now()))
+    fire(hass, "last_session", session(started, dt_util.now(), frozen))
     await hass.async_block_till_done()
     assert hass.states.get("binary_sensor.arcade_playing").state == STATE_ON
     fire(hass, "state", "idle")
@@ -50,9 +50,28 @@ async def end(hass, started):
     await hass.async_block_till_done()
 
 
-def session(started, ended):
+def spans(frozen):
+    """Frozen intervals as the daemon sends them, of (start, end) datetimes."""
+    return [[start.isoformat(), end.isoformat()] for start, end in frozen]
+
+
+def ago(start, end):
+    """A frozen interval, in minutes from now."""
+    now = dt_util.now()
+    return now + timedelta(minutes=start), now + timedelta(minutes=end)
+
+
+async def report_frozen(hass, *frozen, until=None):
+    """What the box says on the frozen topic."""
+    payload = {"until": until.isoformat() if until else None, "session": spans(frozen)}
+    fire(hass, "frozen", json.dumps(payload))
+    await hass.async_block_till_done()
+
+
+def session(started, ended, frozen=()):
     return json.dumps(
         {
+            **({"frozen": spans(frozen)} if frozen else {}),
             "game": "Sonic",
             "system": "megadrive",
             "emulator": "libretro",
@@ -486,3 +505,62 @@ async def test_settings_and_playtime_survive_restart(hass, mqtt_mock, entry, has
     data = hass_storage[f"batocera.{entry.entry_id}"]["data"]
     assert (data["daily_limit"], data["warn_before"], data["warned"]) == (60, 10, None)
     assert (data["play_block"], data["play_break"]) == (90, 120)
+
+
+async def test_the_daily_limit_does_not_count_the_freeze(hass, mqtt_mock, setup):
+    await call(hass, "number", "set_value", "number.arcade_daily_limit", value=30)
+    frozen = ago(-30, -15)
+    await report_frozen(hass, frozen)
+    mqtt_mock.async_publish.reset_mock()
+    started = await play(hass, minutes_ago=40)
+    assert playtime(hass) == 25
+    assert hass.states.get("binary_sensor.arcade_locked").state == STATE_OFF
+    await end(hass, started, [frozen])
+    assert playtime(hass) == 25
+    assert hass.states.get("binary_sensor.arcade_locked").state == STATE_OFF
+    assert (f"{TOPIC}/cmd", "stop", False) not in published(mqtt_mock)
+
+
+async def test_an_open_freeze_stops_the_clock(hass, mqtt_mock, setup, freezer):
+    await play(hass, minutes_ago=10)
+    until = dt_util.now() + timedelta(minutes=5)
+    await report_frozen(hass, (dt_util.now(), until), until=until)
+    await advance(hass, freezer, minutes=4)
+    assert playtime(hass) == 10
+
+
+async def test_a_game_cut_short_keeps_its_freeze(hass, mqtt_mock, setup, freezer):
+    await play(hass, minutes_ago=30)
+    await report_frozen(hass, ago(-20, -10))
+    fire(hass, "availability", "offline")
+    await hass.async_block_till_done()
+    assert playtime(hass) == 20
+    await advance(hass, freezer, hours=1)
+    assert playtime(hass) == 20
+    [kept] = setup.runtime_data.session_log.sessions
+    assert kept.cut and len(kept.frozen) == 1
+
+
+async def test_a_restart_does_not_count_the_freeze_before_the_box_says_it(
+    hass, mqtt_mock, setup, freezer
+):
+    """The retained topics come one at a time, in no order: a game reported
+    before its freeze must not fill the daily limit meanwhile."""
+    await call(hass, "number", "set_value", "number.arcade_daily_limit", value=30)
+    await report_frozen(hass, ago(-30, -15))
+    started = await play(hass, minutes_ago=40)
+    await advance(hass, freezer, seconds=5)  # the store is written
+    assert await hass.config_entries.async_unload(setup.entry_id)
+    await hass.async_block_till_done()
+    mqtt_mock.async_publish.reset_mock()
+    assert await hass.config_entries.async_setup(setup.entry_id)
+    await hass.async_block_till_done()
+    for leaf, payload in (
+        ("availability", "online"),
+        ("started_at", started.isoformat()),
+        ("state", "playing"),
+    ):
+        fire(hass, leaf, payload)
+    await hass.async_block_till_done()
+    assert playtime(hass) == 25
+    assert (f"{TOPIC}/cmd", "stop", False) not in published(mqtt_mock)

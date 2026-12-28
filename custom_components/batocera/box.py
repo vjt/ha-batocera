@@ -40,7 +40,7 @@ from .const import (
     EVENT_WARNING,
     EVENT_YELL,
 )
-from .stats import Session, SessionLog
+from .stats import Session, SessionLog, frozen_spans
 from .wake import LIMITED_BROADCAST, ipv4_address, mac_address
 
 _LOGGER = logging.getLogger(__name__)
@@ -114,6 +114,16 @@ def _mic_state(text: str) -> dict[str, Any] | None:
         return None
     pads = [pad for row in rows if (pad := _mic_pad(row))]
     return {"driver": report["driver"], "opus": report.get("opus") is True, "pads": pads}
+
+
+def _frozen(text: str) -> tuple[tuple[datetime, datetime], ...]:
+    """The running session's frozen intervals, from the daemon's frozen topic
+    (see docs/internals.md); none when the payload does not say."""
+    try:
+        report = json.loads(text)
+    except ValueError:
+        return ()
+    return frozen_spans(report.get("session")) if isinstance(report, dict) else ()
 
 
 # The daemon keeps a window of 60 levels at most (its WINDOW_MAX).
@@ -365,7 +375,7 @@ def play_block(
                 continue
             # What ran past the break's end is new play.
             start, played, until = max(start, until), timedelta(), None
-        played += session.end - start
+        played += session.play(start)
         last_end = session.end
         if played >= block:
             until = session.end + pause
@@ -407,6 +417,9 @@ class Box:
         self.pausable: bool | None = None  # None: not known
         self.public_web: bool | None = None  # EmulationStation's API open to the network
         self.paused = False
+        # When the running session was frozen, as the box says. Kept in the
+        # store: after a restart the game can be told before its freezes.
+        self.frozen_session: tuple[tuple[datetime, datetime], ...] = ()
         # How to wake the box, as it last reported it: kept in the store,
         # for when it is off.
         self.network: dict[str, str] = {}
@@ -514,6 +527,7 @@ class Box:
             elif data.get("counted_start"):
                 self._counted_start = dt_util.parse_datetime(data["counted_start"])
             self.network = dict(data.get("network") or {})  # older stores have none
+            self.frozen_session = frozen_spans(data.get("frozen_session"))
         await self.session_log.async_load()
         # The options say how to wake the box, too.
         entry.async_on_unload(entry.add_update_listener(self._options_changed))
@@ -608,7 +622,7 @@ class Box:
         text = payload.decode(errors="replace")
         if leaf == "availability":
             if text != "online" and self.online and (cut := self.running_session()):
-                self._count(cut.start, cut.end)
+                self._count(cut)
                 self.session_log.add(replace(cut, cut=True))
             self.online = text == "online"
             self._offline = not self.online
@@ -633,6 +647,10 @@ class Box:
                 return
             self.network = network
             self._save()
+        elif leaf == "frozen":
+            if (frozen := _frozen(text)) != self.frozen_session:
+                self.frozen_session = frozen
+                self._save()
         elif leaf == "last_session":
             self._count_session(text)
         elif leaf == "lock":  # our own retained message
@@ -848,18 +866,18 @@ class Box:
         if start is None or end is None or end < start:
             return
         game_id = session.get("game_id")
-        self.session_log.add(
-            Session(
-                start,
-                end,
-                str(session.get("system") or ""),
-                game_id if isinstance(game_id, str) and GAME_ID.match(game_id) else None,
-                str(session.get("game") or ""),
-            )
+        ended = Session(
+            start,
+            end,
+            str(session.get("system") or ""),
+            game_id if isinstance(game_id, str) and GAME_ID.match(game_id) else None,
+            str(session.get("game") or ""),
+            frozen=frozen_spans(session.get("frozen")),
         )
+        self.session_log.add(ended)
         if self._counted_start and start <= self._counted_start:
-            start = end  # counted by an earlier version: nothing to add
-        self._count(start, end)
+            ended = replace(ended, start=end)  # counted by an earlier version: nothing to add
+        self._count(ended)
 
     def _session_running(self) -> bool:
         """Whether the running session is counted as it goes."""
@@ -876,6 +894,7 @@ class Box:
             self.system or "",
             self.game_id,
             self.game or "",
+            frozen=self.frozen_session,
         )
 
     def played_sessions(self, now: datetime | None = None) -> list[Session]:
@@ -886,15 +905,16 @@ class Box:
             return [s for s in sessions if not s.overlaps(running)] + [running]
         return list(sessions)
 
-    def _count(self, start: datetime, end: datetime) -> None:
-        """Count a session as played from start to end, today's part of it
-        that lies after counted_until."""
+    def _count(self, session: Session) -> None:
+        """Count a session's play: today's part of it that lies after
+        counted_until."""
         self._roll_day()
-        since = max(start, self.counted_until or start, dt_util.start_of_local_day())
-        if end > since:
-            self.played += (end - since).total_seconds()
-        if self.counted_until is None or end > self.counted_until:
-            self.counted_until = end
+        since = max(
+            session.start, self.counted_until or session.start, dt_util.start_of_local_day()
+        )
+        self.played += session.play(since).total_seconds()
+        if self.counted_until is None or session.end > self.counted_until:
+            self.counted_until = session.end
         self._save()
 
     def _roll_day(self) -> None:
@@ -919,10 +939,13 @@ class Box:
         total = self.played if self.day == now.date() else 0.0
         # The daemon sends last_session just before "idle": from then on the
         # running session is counted in self.played, up to counted_until.
-        if self._session_running():
-            start: datetime = self.started_at  # type: ignore[assignment]
-            since = max(start, self.counted_until or start, dt_util.start_of_local_day(now))
-            total += max(0.0, (now - since).total_seconds())
+        if running := self.running_session(now):
+            since = max(
+                running.start,
+                self.counted_until or running.start,
+                dt_util.start_of_local_day(now),
+            )
+            total += running.play(since).total_seconds()
         return total
 
     # --- limits ---------------------------------------------------------
@@ -1210,4 +1233,7 @@ class Box:
             "played": self.played,
             "counted_until": self.counted_until.isoformat() if self.counted_until else None,
             "network": self.network,
+            "frozen_session": [
+                [start.isoformat(), end.isoformat()] for start, end in self.frozen_session
+            ],
         }

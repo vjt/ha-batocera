@@ -11,7 +11,7 @@ which hold the history from before ha-batocera.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +37,19 @@ class Session:
     game_id: str | None  # None from daemons before game_id in last_session
     name: str
     cut: bool = False  # the box went away mid-game: ended then, as far as we know
+    # When the box had the game frozen, oldest first: none of it is play.
+    frozen: tuple[tuple[datetime, datetime], ...] = ()
+
+    def play(self, first: datetime | None = None, last: datetime | None = None) -> timedelta:
+        """The time played between first and last, the session's own ends
+        when not given."""
+        since = max(self.start, first or self.start)
+        upto = min(self.end, last or self.end)
+        frozen = sum(
+            (max(timedelta(), min(end, upto) - max(start, since)) for start, end in self.frozen),
+            timedelta(),
+        )
+        return max(timedelta(), upto - since - frozen)
 
     def overlaps(self, other: Session) -> bool:
         """Sessions never overlap on a box: two that do are the same one,
@@ -44,7 +57,7 @@ class Session:
         return self.start == other.start or (self.start < other.end and other.start < self.end)
 
     def row(self) -> list[Any]:
-        return [
+        row = [
             self.start.isoformat(),
             self.end.isoformat(),
             self.system,
@@ -52,17 +65,50 @@ class Session:
             self.name,
             self.cut,
         ]
+        # Only when there is one: versions before freezes read six columns.
+        if self.frozen:
+            row.append([[start.isoformat(), end.isoformat()] for start, end in self.frozen])
+        return row
+
+
+def _instant(value: object) -> datetime | None:
+    """An ISO 8601 time that says its zone, None when value is not one."""
+    try:
+        at = dt_util.parse_datetime(value) if isinstance(value, str) else None
+    except ValueError:  # well formed, but no such time
+        return None
+    return at if at and at.tzinfo else None
+
+
+def frozen_spans(value: object) -> tuple[tuple[datetime, datetime], ...]:
+    """Frozen intervals from a JSON list of [start, end] pairs, oldest
+    first; what is not such a pair is left out."""
+    if not isinstance(value, list):
+        return ()
+    found = []
+    for pair in value:
+        if isinstance(pair, list) and len(pair) == 2:
+            start, end = _instant(pair[0]), _instant(pair[1])
+            if start and end and start <= end:
+                found.append((start, end))
+    return tuple(sorted(found))
 
 
 def _session(row: Any) -> Session | None:
     try:
+        if len(row) == 7:
+            *row, frozen = row
+        else:
+            frozen = []
         start, end, system, game_id, name, cut = row
         start, end = dt_util.parse_datetime(start), dt_util.parse_datetime(end)
     except (TypeError, ValueError):
         return None
     if start is None or end is None or end < start:
         return None
-    return Session(start, end, str(system), game_id or None, str(name), bool(cut))
+    return Session(
+        start, end, str(system), game_id or None, str(name), bool(cut), frozen_spans(frozen)
+    )
 
 
 class SessionLog:
@@ -92,14 +138,16 @@ class SessionLog:
         return {"sessions": [s.row() for s in self.sessions]}
 
 
-def _days(start: datetime, end: datetime):
-    """(local date, seconds) of a session, split at local midnight."""
-    at = dt_util.as_local(start)
-    end = dt_util.as_local(end)
-    while at < end:
+def _days(session: Session):
+    """(local date, seconds played) of a session, split at local midnight."""
+    local = replace(
+        session, start=dt_util.as_local(session.start), end=dt_util.as_local(session.end)
+    )
+    at = local.start
+    while at < local.end:
         midnight = dt_util.start_of_local_day(at.date() + timedelta(days=1))
-        upto = min(end, midnight)
-        yield at.date(), (upto - at).total_seconds()
+        upto = min(local.end, midnight)
+        yield at.date(), local.play(at, upto).total_seconds()
         at = upto
 
 
@@ -111,7 +159,7 @@ class _Range:
         self.games: dict[tuple[str, str], dict[str, Any]] = {}
 
     def add(self, session: Session, playing: bool) -> None:
-        seconds = sum(s for d, s in _days(session.start, session.end) if self.first <= d <= self.last)
+        seconds = sum(s for d, s in _days(session) if self.first <= d <= self.last)
         if seconds <= 0:
             return
         key = (session.system, session.game_id or session.name)
@@ -198,7 +246,7 @@ def compute(box: Box, now: datetime | None = None) -> dict[str, Any]:
     today_range = _Range(today, today)
     month_range = _Range(today.replace(day=1), today)
     for session in sessions:
-        for day, seconds in _days(session.start, session.end):
+        for day, seconds in _days(session):
             if day in per_day:
                 per_day[day][session.system] = per_day[day].get(session.system, 0) + seconds
         today_range.add(session, session == running)
