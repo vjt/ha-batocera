@@ -102,9 +102,10 @@ flowchart LR
   There is no probe, as a probe is a microphone turned on under a driver
   that may not ignore it. `mic.py` asks for the same proof itself: without
   it, it sends nothing and ends with status 1 and one line on stderr, so a
-  hand run on a stock box does no harm. While a reader runs the daemon sets the parameter
-  to `Y`, so the mute button does nothing, and puts the old value back after
-  the last one. It keeps that value in `/var/run/ha-batocera.mute`, beside
+  hand run on a stock box does no harm. While the microphone is on the daemon sets the parameter
+  to `Y`, so the mute button does nothing, and puts the old value back once it
+  is off: not with the last reader, as a press between a pad's return and its
+  reader's start would mute it for good. It keeps that value in `/var/run/ha-batocera.mute`, beside
   the FIFO, and puts it back at its start: a crash does not leave the mute
   button dead. After a SIGKILL the parameter stays `Y` until the daemon is
   started again, which restores it before anything else; the reader, whose
@@ -245,7 +246,7 @@ Files on the box:
 | `/userdata/system/logs/ha-batocera.log` | the daemon's log |
 | `/userdata/system/logs/ha-batocera-mic.log` | a line a second per listening pad: `<pad> <rms> <peak> <frames> <lost>` (dBFS), to set the threshold by; two files of 5 MB at most (`.1` the older); made at the first line, so a box whose pads never listened has none |
 | `/userdata/system/ha-batocera/mic.py`, `overlay.py` | the pads' microphone reader, and the warning triangle and a freeze's countdown, started by the daemon |
-| `/var/run/ha-batocera.mute` | while a reader runs: the value `ignore_mic_mute_button` had before; gone with the last reader |
+| `/var/run/ha-batocera.mute` | while the microphone is on: the value `ignore_mic_mute_button` had before; gone once it is off |
 
 After changing any of them: `batocera-services stop ha_batocera; batocera-services start ha_batocera`.
 
