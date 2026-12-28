@@ -2621,9 +2621,10 @@ class RequestTest(unittest.TestCase):
                          ["es_unreachable"])
 
     def play(self, hotkeys):
-        self.d.hotkeys = Path(self.tmp.name) / "hotkeygen.context"
+        context = Path(self.tmp.name) / "hotkeygen.context"
+        self.d.hotkeys = [context]
         if hotkeys is not None:
-            self.d.hotkeys.write_text(hotkeys)
+            context.write_text(hotkeys)
         with self.assertLogs(hb.log, "INFO"):
             self.d.on_line(self.start_line())
         self.clock.t += hb.PAUSABLE_AFTER
@@ -2638,6 +2639,9 @@ class RequestTest(unittest.TestCase):
             ('{"name": "retroarch", "keys": {"exit": ["KEY_LEFTCTRL", "KEY_C"], "pause": "KEY_P"}}', "ON"),
             ('{"name": "dolphin", "keys": {"exit": ["KEY_LEFTALT", "KEY_F4"]}}', "OFF"),
             ('{"exit": "KEY_ESC", "pause": "KEY_P"}', "ON"),
+            ('{"context": {"name": "mame", "keys": {"pause": "KEY_P"}}, "include_common": true}', "ON"),
+            ('{"context": {"name": "citron", "keys": {"exit": "KEY_F4"}}, "include_common": false}', "OFF"),
+            ('{"context": null, "include_common": true}', None),
             ("not json", None),
             (None, None),  # no context file
         ]:
@@ -3126,8 +3130,8 @@ class DaemonTest(TempDirTest):
         launcher = self.fake_launcher("-p1name", "DualSense Wireless Controller",
                                       "-system", "megadrive", "-rom", self.rom,
                                       "-gameinfoxml", "/tmp/game.xml")
-        self.d.hotkeys = self.tmp / "hotkeygen.context"
-        self.d.hotkeys.write_text('{"name": "retroarch", "keys": {"exit": "KEY_F4"}}')
+        self.d.hotkeys = [self.tmp / "hotkeygen.context"]
+        self.d.hotkeys[0].write_text('{"name": "retroarch", "keys": {"exit": "KEY_F4"}}')
         with self.assertLogs(hb.log, "INFO") as logs:
             self.d.adopt()
         self.assertIn(f"launcher {launcher.pid} was already running", "\n".join(logs.output))
@@ -3173,7 +3177,7 @@ class DaemonTest(TempDirTest):
 
     def test_adopt_without_hotkeys_context(self):
         self.fake_launcher("-system", "megadrive", "-rom", self.rom)
-        self.d.hotkeys = self.tmp / "missing"
+        self.d.hotkeys = [self.tmp / "missing"]
         with self.assertLogs(hb.log, "INFO"):
             self.d.adopt()
         self.assertIn(("batocera/test/emulator", None), self.run.published())
@@ -3184,9 +3188,21 @@ class DaemonTest(TempDirTest):
         self.assertEqual(self.run.calls, [])
         self.assertIsNone(self.d.game)
 
+    def test_the_hotkeys_of_any_release(self):
+        self.assertEqual([str(path) for path in hb.HOTKEYS],
+                         ["/var/run/hotkeygen.state", "/var/run/hotkeygen.context"])
+        self.d.hotkeys = state, context = self.tmp / "hotkeygen.state", self.tmp / "hotkeygen.context"
+        self.assertEqual(hb.emulator_from(self.d.hotkeys_text()), "")  # no game, or no hotkeygen
+        context.write_text('{"name": "cemu", "keys": {"exit": "KEY_F4"}}')
+        self.assertEqual(hb.emulator_from(self.d.hotkeys_text()), "cemu")
+        context.unlink()
+        state.write_text('{"context": {"name": "citron", "keys": {}}, "include_common": true}')
+        self.assertEqual(hb.emulator_from(self.d.hotkeys_text()), "citron")
+
     def test_emulator_from(self):
         self.assertEqual(hb.emulator_from('{"name": "cemu", "keys": {}}'), "cemu")
-        for text in ("not json", "[1]", '{"keys": {}}', '{"name": 3}'):
+        for text in ("", "not json", "[1]", '{"keys": {}}', '{"name": 3}', '{"context": null}',
+                     '{"context": {"keys": {}}, "include_common": true}'):
             self.assertEqual(hb.emulator_from(text), "", text)
 
     def test_lost_launcher_ends_session(self):

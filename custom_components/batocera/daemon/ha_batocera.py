@@ -50,9 +50,10 @@ HOME = Path(os.environ.get("HA_BATOCERA_HOME", "/userdata/system/ha-batocera"))
 FIFO = Path(os.environ.get("HA_BATOCERA_FIFO", "/var/run/ha-batocera.fifo"))
 ROMS = Path("/userdata/roms")
 ES_SETTINGS = Path("/userdata/system/configs/emulationstation/es_settings.cfg")
-# Batocera's hotkeygen (41 and later) keeps the hotkeys of the running
-# emulator here; 43 writes JSON. Later releases may move it to D-Bus.
-HOTKEYS = Path("/var/run/hotkeygen.context")
+# Where Batocera's hotkeygen (41 and later) keeps the hotkeys of the running
+# emulator: Batocera 44's file, there only while a game runs, then the one of
+# the releases before it.
+HOTKEYS = (Path("/var/run/hotkeygen.state"), Path("/var/run/hotkeygen.context"))
 # The program that runs a game: up to Batocera 43, and from 44 on.
 LAUNCHERS = ("emulatorlauncher", "batocera-launch")
 # hotkeygen's init script: S90hotkeygen up to Batocera 43, S30hotkeygen in 44.
@@ -287,17 +288,23 @@ def grab_screen(run=subprocess.run, env=None, width=SCREEN_WIDTH):
     return data
 
 
-def pausable_from(text):
-    """Whether hotkeygen's context maps a pause hotkey; None if unreadable.
-
-    The context is read as JSON, {"name": ..., "keys": {action: key...}},
-    or a bare {action: key...}. Not checked against a box yet.
-    """
+def hotkeys_context(text):
+    """The context hotkeygen keeps, {"name": ..., "keys": {action: key...}}
+    or a bare {action: key...}; None if unreadable. Batocera 44 puts it
+    under "context", beside "include_common"."""
     try:
         context = json.loads(text)
     except ValueError:
         return None
-    if not isinstance(context, dict):
+    if isinstance(context, dict):
+        context = context.get("context", context)
+    return context if isinstance(context, dict) else None
+
+
+def pausable_from(text):
+    """Whether hotkeygen's context maps a pause hotkey; None if unreadable."""
+    context = hotkeys_context(text)
+    if context is None:
         return None
     keys = context.get("keys", context)
     return "pause" in keys if isinstance(keys, dict) else None
@@ -308,10 +315,7 @@ def emulator_from(text):
 
     It is the emulator's own name: "retroarch" for every libretro core.
     """
-    try:
-        name = json.loads(text).get("name")
-    except (ValueError, AttributeError):
-        return ""
+    name = (hotkeys_context(text) or {}).get("name")
     return name if isinstance(name, str) else ""
 
 
@@ -1921,14 +1925,21 @@ class Daemon:
             self.pub("paused", on_off(want))
         self.respond(rid, paused=self.game["paused"])
 
+    def hotkeys_text(self):
+        """What hotkeygen keeps of the running emulator, from the file this
+        release has; "" when there is none."""
+        for path in self.hotkeys:
+            try:
+                return path.read_text()
+            except OSError:
+                continue
+        return ""
+
     def check_pausable(self):
         """Read whether the running emulator has a pause hotkey."""
         if not self.game:
             return
-        try:
-            pausable = pausable_from(self.hotkeys.read_text())
-        except OSError:
-            pausable = None
+        pausable = pausable_from(self.hotkeys_text())
         self.game["pausable"] = pausable
         self.pub("pausable", on_off(pausable))
 
@@ -2170,12 +2181,9 @@ class Daemon:
         if not found:
             return
         pid, system, rom = found
-        try:
-            emulator = emulator_from(self.hotkeys.read_text())
-        except OSError:
-            emulator = ""
         log.info("launcher %d was already running", pid)
-        self.start(pid, system, emulator, "", rom, started=started_at(pid))
+        self.start(pid, system, emulator_from(self.hotkeys_text()), "", rom,
+                   started=started_at(pid))
 
     def end(self):
         g, self.game = self.game, None

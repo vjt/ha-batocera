@@ -454,9 +454,7 @@ restrict it. The installer points out the same, and `es_web_notifier`
   EmulationStation stopped.
 - **Checked on one box.** The catalog, covers, search, launch, stop and the
   screen are checked on one x86_64 box with Batocera 43. Pause and Kid mode
-  are not checked on the box yet. Other releases may answer differently,
-  and newer ones may move `hotkeygen`'s hotkeys to D-Bus, which would leave
-  pause unknown.
+  are not checked on the box yet. Other releases may answer differently.
 
 ## License
 
