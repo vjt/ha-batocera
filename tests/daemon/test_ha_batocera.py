@@ -1037,8 +1037,7 @@ class MicTest(MicCase):
                                        "[Errno 24] Too many open files"])
         self.assertEqual(self.d.readers, {})
         self.assertEqual(self.state_of(), "failed")
-        self.assertEqual(self.param.read_text(), "N\n")  # no reader: the button as it was
-        self.assertFalse(self.kept.exists())
+        self.assertEqual(self.param.read_text(), "Y")  # the switch is on: no reader, but no button either
         with self.assertNoLogs(hb.log):
             self.step(hb.MIC_SCAN)  # not again before MIC_RETRY
         self.assertEqual(self.state_of(), "failed")
@@ -1087,6 +1086,23 @@ class MicTest(MicCase):
         self.assertEqual(self.state_of(), "off")
         self.assertEqual(self.param.read_text(), "N\n")
         self.assertFalse(self.kept.exists())
+
+    def test_the_button_does_nothing_while_the_pads_are_away(self):
+        # A press between a pad's return and its reader's start would mute it
+        # with a button that then does nothing: muted for good.
+        self.mic()
+        self.assertEqual(self.readers.nodes, [])
+        self.assertEqual(self.param.read_text(), "Y")
+        self.d.on_mqtt("batocera/test/mic (null)")
+        self.assertEqual(self.param.read_text(), "N\n")
+        self.assertFalse(self.kept.exists())
+
+    def test_the_button_works_where_no_microphone_can_listen(self):
+        self.d.opus = False
+        self.pad(2, GREY)
+        self.mic()
+        self.assertEqual(self.state_of(), "failed")
+        self.assertEqual(self.param.read_text(), "N\n")
 
     def test_a_crash_leaves_the_button_s_value_to_the_next_daemon(self):
         self.listen()
@@ -1161,9 +1177,9 @@ class MicTest(MicCase):
         self.assertEqual(self.state()["pads"], [
             {"id": GREY, "name": "", "battery": None, "state": "absent"}])
         self.assertEqual(Path(self.node(2)).read_bytes(), b"")
-        self.assertEqual(self.param.read_text(), "N\n")
         for _ in range(3):
             self.step(hb.MIC_SCAN)
+        self.assertEqual(self.param.read_text(), "Y")  # no press can mute it as it comes back
         self.assertEqual(self.readers.nodes, [self.node(2)])
         self.pad(5, GREY)
         with self.assertLogs(hb.log, "INFO"):

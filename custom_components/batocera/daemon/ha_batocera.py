@@ -1220,7 +1220,7 @@ class Daemon:
         self.rom_root = rom_root  # where each system's ROM folder is
         self.hidraw = hidraw  # where the kernel shows the pads
         self.mute_param = mute_param  # the driver's switch for the mute button
-        self.mute_kept = mute_kept  # its value before the first reader, while one runs
+        self.mute_kept = mute_kept  # its value before the microphone was turned on, while it is
         self.proc = proc      # where the processes holding a pad open are found
         self.dev = dev        # where the pads' nodes are
         self.shutting_down = None  # the shutdown in progress: {rid, until}
@@ -1491,6 +1491,11 @@ class Daemon:
             log.warning("mic: no %s: the pads' driver may take their microphone for input, "
                         "none listens", self.mute_param)
             self.driver_warned = True
+        # From here to the switch turned off, whatever becomes of the pads: a
+        # press between a pad's return and its reader's start would mute it.
+        listen = named and driver == "ok" and self.opus
+        if listen:
+            self.ignore_mute_button()
         found = pads(self.hidraw, self.dev)
         held = [found[pad].node for pad in named & found.keys()]
         holders = hidraw_holders(held, self.proc) if driver == "ok" and held else {}
@@ -1519,7 +1524,7 @@ class Daemon:
                 state = "failed"
             report.append({"id": pad, "name": there.name if there else "",
                            "battery": there.battery if there else None, "state": state})
-        if not self.readers:
+        if not listen:
             self.restore_mute_button()
         self.publish_mic_state({"driver": driver, "opus": self.opus, "pads": report})
 
@@ -1545,8 +1550,8 @@ class Daemon:
 
     def ignore_mute_button(self):
         """Where the driver has the parameter: its value kept in mute_kept,
-        then Y written, so the mute button does nothing while a microphone
-        listens. Nothing is written unless the value is kept."""
+        then Y written, so the mute button does nothing while the microphone
+        is on. Nothing is written unless the value is kept."""
         if self.mute_kept.exists() or not self.mute_param.exists():
             return
         try:
@@ -1556,8 +1561,8 @@ class Daemon:
             log.warning("mute button: %s", err)
 
     def restore_mute_button(self):
-        """The parameter's value from before the first reader, put back
-        from mute_kept, which then goes: after the last reader, and at the
+        """The parameter's value from before the microphone was turned on, put
+        back from mute_kept, which then goes: once it is off, and at the
         start, for what a crash left."""
         if not self.mute_kept.exists():
             return
@@ -1568,11 +1573,10 @@ class Daemon:
         self.mute_kept.unlink(missing_ok=True)
 
     def start_reader(self, pad, node):
-        """A reader for a pad, and a thread for its lines (read_mic). The
-        mute button is set to do nothing first. Whether it started: one that
-        cannot (no file for its stderr, no process) is failed, as one that
-        ended by itself, and tried again after MIC_RETRY s."""
-        self.ignore_mute_button()
+        """A reader for a pad, and a thread for its lines (read_mic). Whether
+        it started: one that cannot (no file for its stderr, no process) is
+        failed, as one that ended by itself, and tried again after MIC_RETRY
+        s."""
         try:
             reader, errors = self.spawn_reader(node)
         except OSError as err:
