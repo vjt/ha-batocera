@@ -261,6 +261,21 @@ class StartTimeTest(TempDirTest):
         self.assertIsNone(hb.starttime(78, self.tmp))  # gone
 
 
+class DescendantsTest(TempDirTest):
+    def test_a_name_cut_inside_a_character(self):
+        script = self.tmp / ("a" * 14 + "\u00e9")  # the kernel keeps 15 bytes of a name: half of the last letter
+        script.write_text("#!/bin/sh\nsleep 300 &\nwait\n")
+        script.chmod(0o755)
+        launcher = subprocess.Popen(["sh", "-c", '"$1"; :', "sh", str(script)], start_new_session=True)
+        self.addCleanup(launcher.wait)
+        self.addCleanup(os.killpg, launcher.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while len(found := hb.descendants(launcher.pid)) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(found), 2)  # the script and its child
+        self.assertEqual(Path(f"/proc/{found[0]}/comm").read_bytes(), b"a" * 14 + b"\xc3\n")
+
+
 class GameIdTest(unittest.TestCase):
     def test_md5_of_the_path(self):
         # The same id names the game in the catalog and while it runs.

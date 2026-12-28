@@ -947,12 +947,13 @@ def exit_text(rc, errors):
 
 
 def descendants(pid):
-    """All descendants of pid, deepest last."""
+    """All descendants of pid, deepest last. Read as bytes, as in
+    starttime(): the kernel cuts a name at 15 bytes, inside a character too."""
     children = {}
     for entry in Path("/proc").iterdir():
         if entry.name.isdigit():
             try:
-                ppid = int(entry.joinpath("stat").read_text().rsplit(")", 1)[1].split()[1])
+                ppid = int(entry.joinpath("stat").read_bytes().rsplit(b")", 1)[1].split()[1])
             except (OSError, IndexError, ValueError):
                 continue
             children.setdefault(ppid, []).append(int(entry.name))
