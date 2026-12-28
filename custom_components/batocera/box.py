@@ -63,8 +63,8 @@ INTERFACE = re.compile(r"^[\w.:-]{1,15}$")
 YELL_THRESHOLD = -25
 YELL_NEED = 8
 YELL_WINDOW = 12
-# The yell guard's ladder, by the yells of today: so many spoken warnings,
-# then freezes of so many minutes, the last one for every yell after it.
+# The yell guard's ladder, by the yells of today: so many spoken warnings
+# before every freeze, and the minutes of each, the last for all after it.
 YELL_WARNINGS = 3
 YELL_FREEZES = (1, 2, 5, 10, 15)
 # watch counts the yells, on climbs the ladder.
@@ -175,9 +175,8 @@ def _yell(text: str) -> dict[str, Any] | None:
 
 def yell_step(count: int) -> int:
     """What today's count-th yell brings: minutes of freeze, 0 a warning."""
-    if count <= YELL_WARNINGS:
-        return 0
-    return YELL_FREEZES[min(count - YELL_WARNINGS, len(YELL_FREEZES)) - 1]
+    freezes, warned = divmod(count, YELL_WARNINGS + 1)
+    return 0 if warned else YELL_FREEZES[min(freezes, len(YELL_FREEZES)) - 1]
 
 
 class BoxError(Exception):
@@ -751,7 +750,7 @@ class Box:
                 self.hass, self._async_freeze_for_yells(minutes), "batocera freeze"
             )
         elif minutes == 0:
-            self._say(speech.too_loud(self.yell_count, YELL_WARNINGS))
+            self._say(speech.too_loud(self.yell_count % (YELL_WARNINGS + 1), YELL_WARNINGS))
 
     async def _async_freeze_for_yells(self, minutes: int) -> None:
         """The ladder's freeze, said once the box has done it. One it refuses
