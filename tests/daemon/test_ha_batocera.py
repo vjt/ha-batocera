@@ -221,6 +221,28 @@ class Clock:
         return self.t
 
 
+class ClockTest(unittest.TestCase):
+    """The time of day can be set while the daemon runs, as by NTP on a box
+    with a wrong clock: no delay moves with it. The other tests that wait
+    move the uptime only, too, where nothing is told by the time of day."""
+
+    def test_timers_run_on_the_uptime(self):
+        day, up, ran = Clock(), Clock(100.0), []
+        d = hb.Daemon("batocera/test", {}, run=Recorder(), now=day, uptime=up)
+        d.at("x", 10, lambda: ran.append(up.t))
+        for step in (3600, -7200):
+            day.t += step
+            d.run_timers()
+            self.assertEqual((ran, d.timeout()), ([], 10), step)
+        up.t += 10
+        d.run_timers()
+        self.assertEqual(ran, [110.0])
+
+    def test_the_uptime(self):
+        self.assertAlmostEqual(hb.uptime(), float(Path("/proc/uptime").read_text().split()[0]), delta=1)
+        self.assertIs(hb.Daemon("batocera/test", {}).uptime, hb.uptime)
+
+
 class TempDirTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -370,7 +392,8 @@ class ScreenTest(unittest.TestCase):
         self.clock = Clock()
 
     def daemon(self, run):
-        return hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=run, now=self.clock)
+        return hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=run, now=self.clock,
+                         uptime=self.clock)
 
     def screens(self, run):
         return [p for t, p in run.published() if t == "batocera/test/screen"]
@@ -454,7 +477,7 @@ class LiveTest(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
         self.run = ScreenRecorder()
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock)
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=self.clock)
 
     def lives(self):
         return [p for t, p in self.run.published() if t == "batocera/test/live"]
@@ -522,7 +545,8 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(self.lives(), [b"\xff\xd8menu", b"\xff\xd8menu"])
 
     def test_screenshots_off_means_no_live(self):
-        d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock, screen_every=0)
+        d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=self.clock,
+                      screen_every=0)
         d.on_mqtt("batocera/test/watch live")
         self.assertNotIn("live", d.timers)
 
@@ -562,7 +586,8 @@ class SayTest(unittest.TestCase):
 
     def setUp(self):
         self.run = Recorder()
-        self.d = hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=self.run, now=Clock())
+        self.d = hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=self.run, now=Clock(),
+                           uptime=Clock())
         self.players = Players()
         self.addCleanup(self.hush)
 
@@ -785,7 +810,7 @@ class MicCase(TempDirTest):
         self.addCleanup(self.readers.close)
 
     def daemon(self):
-        return hb.Daemon("batocera/test", {}, run=self.run, now=self.clock, hidraw=self.hidraw,
+        return hb.Daemon("batocera/test", {}, run=self.run, now=self.clock, uptime=self.clock, hidraw=self.hidraw,
                          mute_param=self.param, mute_kept=self.kept, proc=self.proc, dev=self.dev)
 
     def node(self, n):
@@ -826,6 +851,10 @@ class MicCase(TempDirTest):
 class MicTest(MicCase):
     """The pads Home Assistant names listen, one mic.py each, while the
     driver is proven to ignore their microphone and nobody else reads them."""
+
+    def setUp(self):
+        super().setUp()
+        self.d.now = Clock()  # the time of day stands still: nothing here goes by it
 
     def test_subscribes_to_mic(self):
         with mock.patch.object(hb.subprocess, "Popen") as popen:
@@ -1345,6 +1374,18 @@ class YellTest(MicCase):
             self.hear(-15, times=7)                # t0 + 30 … t0 + 36: a new window fills
             self.assertEqual(len(self.yells()), 1)
             self.hear(-15)                         # its eighth second
+        self.assertEqual(len(self.yells()), 2)
+
+    def test_the_time_of_day_is_only_told(self):
+        day = self.d.now = Clock(self.clock.t - 3600)
+        with self.assertLogs(hb.log, "INFO"):
+            self.hear(-15, times=8)
+            self.assertEqual(json.loads(self.yells()[0])["at"], hb.iso(day.t))
+            day.t += 7200                          # set meanwhile
+            self.hear(-15, times=29 + 7)           # deaf, then a window that fills
+            self.assertEqual(len(self.yells()), 1)
+            day.t -= 7200
+            self.hear(-15)
         self.assertEqual(len(self.yells()), 2)
 
     def test_a_single_shout_is_not(self):
@@ -2058,7 +2099,7 @@ class CatalogDaemonTest(TempDirTest):
         self.clock = Clock()
         self.settings = {}
         # boot() looks for a mute button value a crash left: never the box's own.
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=self.clock,
                            es=hb.EsApi(self.fake.url), settings=lambda: self.settings,
                            mute_kept=self.tmp / "mute")
 
@@ -2370,7 +2411,7 @@ class RequestTest(unittest.TestCase):
         self.addCleanup(self.fake.close)
         self.run = FfmpegRecorder()
         self.clock = Clock()
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=self.clock,
                            es=hb.EsApi(self.fake.url), settings=dict)
         with self.assertLogs(hb.log, "INFO"):
             self.d.refresh_catalog()
@@ -2812,7 +2853,7 @@ class FolderPictureTest(TempDirTest):
         self.fake.systems = SYNTHETIC["systems"][:1]
         self.fake.games = {"megadrive": games}
         self.run = FfmpegRecorder()
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(),
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=Clock(),
                            es=hb.EsApi(self.fake.url), rom_root=self.tmp / "roms",
                            settings=lambda: {"FolderViewMode": "always"})
         self.refresh()
@@ -2912,7 +2953,7 @@ class NetRecorder(Recorder):
 class NetworkTest(unittest.TestCase):
     def check(self, wake_on_lan=False, **net):
         self.run = NetRecorder(**net)
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(),
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=Clock(),
                            wake_on_lan=wake_on_lan)
         with self.assertLogs(hb.log, "INFO"):
             self.d.check_network()
@@ -2926,7 +2967,7 @@ class NetworkTest(unittest.TestCase):
             "interface": "eth0", "mac": "38:05:25:0a:0b:0c", "broadcast": "192.0.2.255",
             "wake_on": "g", "supports_wake_on": "pumbg"}])
         self.assertNotIn(["ethtool", "-s", "eth0", "wol", "g"], [c for c, _ in self.run.calls])
-        self.assertEqual(self.d.timers["network"][0], self.d.now() + hb.NETWORK_EVERY)
+        self.assertEqual(self.d.timers["network"][0], self.d.uptime() + hb.NETWORK_EVERY)
         self.run.calls.clear()
         self.d.check_network()
         self.assertEqual(self.reports(), [])  # retained: only when it changes
@@ -2962,10 +3003,10 @@ class NetworkTest(unittest.TestCase):
 
     def test_no_network_yet(self):
         self.run = NetRecorder(routes=[])
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock())
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=Clock())
         self.d.check_network()
         self.assertEqual(self.reports(), [])
-        self.assertEqual(self.d.timers["network"][0], self.d.now() + hb.NETWORK_RETRY)
+        self.assertEqual(self.d.timers["network"][0], self.d.uptime() + hb.NETWORK_RETRY)
 
     def test_what_cannot_be_told_is_empty(self):
         class Missing(Recorder):  # no ethtool, and ip says odd things
@@ -2978,7 +3019,7 @@ class NetworkTest(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, out.encode(), b"")
 
         self.run = Missing()
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock())
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=Clock())
         with self.assertLogs(hb.log, "INFO"):
             self.d.check_network()
         self.assertEqual(self.reports(), [{"interface": "eth0", "mac": "", "broadcast": "",
@@ -2991,7 +3032,8 @@ class DaemonTest(TempDirTest):
         super().setUp()
         self.run = Recorder()
         self.clock = Clock()
-        self.d = hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=self.run, now=self.clock)
+        self.d = hb.Daemon("batocera/test", {"XDG_CONFIG_HOME": "/x"}, run=self.run, now=self.clock,
+                           uptime=self.clock)
         system = self.tmp / "roms" / "megadrive"
         system.mkdir(parents=True)
         (system / "gamelist.xml").write_text(GAMELIST)
@@ -3189,7 +3231,7 @@ class DaemonTest(TempDirTest):
         child = hb.descendants(launcher.pid)
         self.assertEqual(len(child), 2)
         self.pid = launcher.pid
-        self.d.now = time.time  # stop() waits in real time
+        self.d.uptime = hb.uptime  # stop() waits in real time
         with self.assertLogs(hb.log, "INFO") as logs, mock.patch.object(hb, "STOP_GRACE", 0.5):
             self.d.on_line(self.start_line())
             self.d.stop()
@@ -3275,7 +3317,7 @@ class ServeTest(TempDirTest):
         launcher = mock.patch.object(hb, "running_launcher", return_value=None)
         launcher.start()
         self.addCleanup(launcher.stop)
-        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=self.clock,
+        self.d = hb.Daemon("batocera/test", {}, run=self.run, now=Clock(), uptime=self.clock,
                            es=hb.EsApi(self.fake.url), settings=dict, screen_every=0,
                            hidraw=self.hidraw, mute_param=self.param, mute_kept=self.tmp / "mute",
                            proc=self.proc, dev=self.dev)

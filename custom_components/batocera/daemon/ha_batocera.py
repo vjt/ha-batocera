@@ -198,6 +198,12 @@ def game_id(path):
     return hashlib.md5(path.encode(), usedforsecurity=False).hexdigest()[:12]
 
 
+def uptime():
+    """Seconds since the box started, those asleep included. Nobody sets
+    it, as they do the time of day (NTP, after a wrong hardware clock)."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
 def iso(ts):
     return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
 
@@ -1168,7 +1174,7 @@ def mic_log_handler(daemon_log):
 
 
 class Daemon:
-    def __init__(self, base, env, run=subprocess.run, now=time.time, es=None,
+    def __init__(self, base, env, run=subprocess.run, now=time.time, uptime=uptime, es=None,
                  settings=es_settings, hotkeys=HOTKEYS, screen_every=SCREEN_EVERY,
                  es_alive=es_alive, shutdown_flag=SHUTDOWN_FLAG, wake_on_lan=False,
                  rom_root=ROMS, hidraw=HIDRAW, mute_param=MUTE_PARAM, mute_kept=MUTE_KEPT,
@@ -1176,7 +1182,8 @@ class Daemon:
         self.base = base
         self.env = env
         self.run = run
-        self.now = now
+        self.now = now        # the time of day: for what is told, never to wait by
+        self.uptime = uptime  # what every delay and deadline goes by
         self.es = es or EsApi()
         self.settings = settings
         self.hotkeys = hotkeys
@@ -1230,12 +1237,12 @@ class Daemon:
 
     def at(self, name, delay, function):
         """Run function in delay seconds, replacing the timer of that name."""
-        self.timers[name] = (self.now() + delay, function)
+        self.timers[name] = (self.uptime() + delay, function)
 
     def run_timers(self):
         for name, timer in sorted(self.timers.items(), key=lambda item: item[1][0]):
             # A timer that ran may have replaced or cancelled this one.
-            if timer[0] <= self.now() and self.timers.get(name) == timer:
+            if timer[0] <= self.uptime() and self.timers.get(name) == timer:
                 del self.timers[name]
                 timer[1]()
 
@@ -1244,7 +1251,7 @@ class Daemon:
         first = min((when for when, _ in self.timers.values()), default=None)
         if first is None:
             return CHECK_EVERY
-        return max(0.0, min(CHECK_EVERY, first - self.now()))
+        return max(0.0, min(CHECK_EVERY, first - self.uptime()))
 
     # --- MQTT out ---------------------------------------------------------
 
@@ -1359,8 +1366,8 @@ class Daemon:
             return
         if self.screen_every <= 0:  # screenshots are off in the settings
             return
-        watched = self.now() < self.live_until
-        self.live_until = self.now() + LIVE_LEASE
+        watched = self.uptime() < self.live_until
+        self.live_until = self.uptime() + LIVE_LEASE
         if not watched:
             self.live_sent = None  # a new viewer gets the first frame
             self.at("live", 0, self.live)
@@ -1369,7 +1376,7 @@ class Daemon:
         """While watched, a big frame every LIVE_EVERY s when the screen
         changed. Not retained: it is for whoever watches now. Failures are
         screen()'s to report."""
-        if self.now() >= self.live_until:
+        if self.uptime() >= self.live_until:
             return
         self.at("live", LIVE_EVERY, self.live)
         try:
@@ -1471,7 +1478,7 @@ class Daemon:
                 state = "off"
             elif holders.get(there.node, set()) - {reader[0].pid if reader else None}:
                 state = "busy"
-            elif not self.opus or (failed_at is not None and self.now() - failed_at < MIC_RETRY):
+            elif not self.opus or (failed_at is not None and self.uptime() - failed_at < MIC_RETRY):
                 state = "failed"
             elif reader and self.muted.get(pad):
                 state = "muted"
@@ -1541,7 +1548,7 @@ class Daemon:
             reader, errors = self.spawn_reader(node)
         except OSError as err:
             log.warning("reader of %s could not start: %s", pad, err)
-            self.failed[pad] = self.now()
+            self.failed[pad] = self.uptime()
             return False
         self.readers[pad] = (reader, errors)
         self.failed.pop(pad, None)
@@ -1592,7 +1599,7 @@ class Daemon:
             self.unheard.add(pad)
             log.warning("reader of %s: no audio decoded in a second, %d reports would not decode",
                         pad, level.failed)
-        if self.now() < self.deaf_until or self.saying:
+        if self.uptime() < self.deaf_until or self.saying:
             self.windows.clear()
             return
         window = self.windows.setdefault(pad, deque(maxlen=self.mic["window"]))
@@ -1618,7 +1625,7 @@ class Daemon:
         _, errors = self.drop_reader(pad)
         log.warning("reader of %s ended: %s", pad, exit_text(reader.wait(), errors))
         self.turn_off_mic(pad, reader.args[-1])
-        self.failed[pad] = self.now()
+        self.failed[pad] = self.uptime()
         self.mic_scan()
 
     def end_reader(self, pad, why):
@@ -1673,7 +1680,7 @@ class Daemon:
             "threshold": self.mic["threshold"],
         }), retain=False)
         self.windows.clear()
-        self.deaf_until = self.now() + MIC_DEAF
+        self.deaf_until = self.uptime() + MIC_DEAF
         log.info("yell from %s: %s", pad, " ".join(f"{rms:.1f}" for rms in window))
 
     def warn(self, seconds):
@@ -1852,7 +1859,7 @@ class Daemon:
         log.info("launch of %s requested", rom.path)
         if self.game:
             self.stop()
-        self.launching = {"rid": rid, "rom": rom, "until": self.now() + LAUNCH_IDLE_WAIT}
+        self.launching = {"rid": rid, "rom": rom, "until": self.uptime() + LAUNCH_IDLE_WAIT}
         self.launch_step()
 
     def launch_step(self):
@@ -1873,9 +1880,9 @@ class Daemon:
                 self.launching = None
                 return self.respond(job["rid"], "es_unreachable")
             self.respond(job["rid"])
-            job.update(rid=None, until=self.now() + LAUNCH_START_WAIT)
+            job.update(rid=None, until=self.uptime() + LAUNCH_START_WAIT)
             self.at("launch", LAUNCH_START_WAIT, self.launch_timeout)
-        elif self.now() >= job["until"]:
+        elif self.uptime() >= job["until"]:
             log.warning("launch of %s: EmulationStation %s", job["rom"].path,
                         "is still busy" if running else "does not answer")
             self.launching = None
@@ -1952,7 +1959,7 @@ class Daemon:
             self.timers.pop("launch", None)
         if self.game:
             self.stop()
-        self.shutting_down = {"rid": rid, "until": self.now() + SHUTDOWN_IDLE_WAIT}
+        self.shutting_down = {"rid": rid, "until": self.uptime() + SHUTDOWN_IDLE_WAIT}
         self.shutdown_step()
 
     def shutdown_step(self):
@@ -1981,9 +1988,9 @@ class Daemon:
                 return self.respond(job["rid"],
                                     "es_unreachable" if isinstance(err, EsError) else "failed")
             self.respond(job["rid"])
-            job.update(rid=None, until=self.now() + ES_QUIT_WAIT)
+            job.update(rid=None, until=self.uptime() + ES_QUIT_WAIT)
             self.at("shutdown", SHUTDOWN_POLL, self.shutdown_wait)
-        elif self.now() >= job["until"]:
+        elif self.uptime() >= job["until"]:
             log.warning("shutdown: EmulationStation %s",
                         "is still busy" if running else "does not answer")
             self.shutting_down = None
@@ -1995,7 +2002,7 @@ class Daemon:
         """Power off once EmulationStation has saved and left; after
         ES_QUIT_WAIT, anyway: the box was asked to go off."""
         if self.es_alive():
-            if self.now() < self.shutting_down["until"]:
+            if self.uptime() < self.shutting_down["until"]:
                 return self.at("shutdown", SHUTDOWN_POLL, self.shutdown_wait)
             log.warning("EmulationStation still runs %ds after /quit: shutting down anyway",
                         ES_QUIT_WAIT)
@@ -2204,8 +2211,8 @@ class Daemon:
                      capture_output=True, timeout=60)
         except (OSError, subprocess.SubprocessError) as err:
             log.warning("emukill: %s", err)
-        deadline = self.now() + STOP_GRACE
-        while self.launcher_alive() and self.now() < deadline:
+        deadline = self.uptime() + STOP_GRACE
+        while self.launcher_alive() and self.uptime() < deadline:
             time.sleep(0.5)
         if self.launcher_alive():
             pid = self.game["pid"]
@@ -2351,7 +2358,7 @@ class Daemon:
         self.boot()
         try:
             while True:
-                if sub is None and self.now() >= sub_at:
+                if sub is None and self.uptime() >= sub_at:
                     sub = self.spawn_sub()
                     threading.Thread(target=self.guarded, args=(self.read_sub, sub.stdout, pool),
                                      daemon=True).start()
@@ -2365,7 +2372,7 @@ class Daemon:
                     if line is None:  # only mosquitto_sub ends
                         log.warning("mosquitto_sub exited (rc %s), retrying in %ds",
                                     sub.wait(), SUB_RETRY)
-                        sub, sub_at = None, self.now() + SUB_RETRY
+                        sub, sub_at = None, self.uptime() + SUB_RETRY
                     else:
                         handler(line)
                 self.run_timers()
