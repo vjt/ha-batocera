@@ -53,6 +53,8 @@ ES_SETTINGS = Path("/userdata/system/configs/emulationstation/es_settings.cfg")
 # Batocera's hotkeygen (41 and later) keeps the hotkeys of the running
 # emulator here; 43 writes JSON. Later releases may move it to D-Bus.
 HOTKEYS = Path("/var/run/hotkeygen.context")
+# The program that runs a game: up to Batocera 43, and from 44 on.
+LAUNCHERS = ("emulatorlauncher", "batocera-launch")
 # hotkeygen's init script: S90hotkeygen up to Batocera 43, S30hotkeygen in 44.
 INIT_D = Path("/etc/init.d")
 
@@ -909,8 +911,8 @@ def started_at(pid):
 def launcher_args(pid):
     """(system, rom) from the command line of launcher pid, or None.
 
-    Read from emulatorlauncher's command line, "python emulatorlauncher
-    -system <system> -rom <rom> ...", not from a log that may be a launch old.
+    Read from the launcher's command line, "python <one of LAUNCHERS> -system
+    <system> -rom <rom> ...", not from a log that may be a launch old.
     The ROM is the path ES launched, even for a .squashfs game, which the
     launcher mounts and hands its scripts by the mount.
     """
@@ -918,7 +920,7 @@ def launcher_args(pid):
         argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
     except OSError:
         return None
-    if not any(Path(arg).name == "emulatorlauncher" for arg in argv[:2]):
+    if not any(Path(arg).name in LAUNCHERS for arg in argv[:2]):
         return None
     opts = dict(zip(argv, argv[1:]))  # each argument -> the one after it
     if opts.get("-system") and opts.get("-rom"):

@@ -3104,12 +3104,12 @@ class DaemonTest(TempDirTest):
         self.assertIn("Bare never ended", "\n".join(logs.output))
         self.assertEqual(sum(t.endswith("/last_session") for t, _ in self.run.published()), 1)
 
-    def fake_launcher(self, *args):
-        """A process with emulatorlauncher's command line, as Batocera runs
+    def fake_launcher(self, *args, name="emulatorlauncher"):
+        """A process with the launcher's command line, as Batocera runs
         it. Popen returns once the exec has closed the child's close-on-exec
         descriptors, before the kernel has set the new program's command
         line, which reads empty meanwhile: it is waited for."""
-        script = self.tmp / "emulatorlauncher"
+        script = self.tmp / name
         script.write_text("import time\ntime.sleep(60)\n")
         launcher = subprocess.Popen([sys.executable, str(script), *args])
         self.addCleanup(launcher.wait)
@@ -3156,6 +3156,20 @@ class DaemonTest(TempDirTest):
         published = self.run.published()
         self.assertIn(("batocera/test/game", "Sonic & Knuckles"), published)
         self.assertIn(("batocera/test/game_id", hb.game_id(rom)), published)
+
+    def test_the_launcher_of_batocera_44(self):
+        Path(self.rom).with_name("gamelist.xml").write_text(
+            GAMELIST.replace("./Sonic.zip", "./Sonic.squashfs"))
+        rom = str(Path(self.rom).with_name("Sonic.squashfs"))
+        launcher = self.fake_launcher("-system", "megadrive", "-rom", rom, name="batocera-launch")
+        with self.assertLogs(hb.log, "INFO"):
+            self.d.adopt()
+            self.assertEqual(self.d.game and (self.d.game["pid"], self.d.game["id"]),
+                             (launcher.pid, hb.game_id(rom)))
+            self.d.end()
+            self.d.on_line("\t".join(["gameStart", str(launcher.pid), "megadrive", "libretro",
+                                      "genesisplusgx", "/var/run/squashfs/Sonic/Sonic.md"]))
+        self.assertEqual(self.d.game["id"], hb.game_id(rom))
 
     def test_adopt_without_hotkeys_context(self):
         self.fake_launcher("-system", "megadrive", "-rom", self.rom)
