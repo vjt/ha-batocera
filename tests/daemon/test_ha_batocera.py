@@ -1177,9 +1177,9 @@ class MicTest(MicCase):
         self.assertEqual(self.state()["pads"], [
             {"id": GREY, "name": "", "battery": None, "state": "absent"}])
         self.assertEqual(Path(self.node(2)).read_bytes(), b"")
-        self.assertEqual(self.param.read_text(), "N\n")
         for _ in range(3):
             self.step(hb.MIC_SCAN)
+        self.assertEqual(self.param.read_text(), "Y")  # no press can mute it as it comes back
         self.assertEqual(self.readers.nodes, [self.node(2)])
         self.pad(5, GREY)
         with self.assertLogs(hb.log, "INFO"):
