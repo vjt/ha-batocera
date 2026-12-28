@@ -72,8 +72,9 @@ own count, with the years before.
 
 ### The microphone
 
-- **A yell warning**: a pad's microphone hears a sustained yell, the TV
+- **A yell guard**: a pad's microphone hears a sustained yell, the TV
   shows a triangle, Home Assistant counts it and fires `batocera_yell`.
+  Turned on, it warns aloud, then freezes the game for longer each time.
 
 ### Stop, pause, power, limits
 
@@ -224,10 +225,12 @@ Assistant decides, the box obeys:
   stopped, again every minute while one keeps running. While locked, the
   page shows GAME OVER and launches are refused; a game started on the box
   itself is stopped as soon as it starts, since Batocera ignores the hook's
-  exit code.
+  exit code. A [freeze for yelling](#the-microphone-1) stops no game that
+  way, and the page's banner says TOO LOUD — FROZEN UNTIL 15:30.
 - `binary_sensor.<box>_locked` says why in `reason` (`manual`, `window`,
-  `limit` or `break`: the first that applies) and, in `until`, when games
-  are allowed again, to the minute: the end of the break, then midnight if
+  `limit`, `break` or `yell`, a freeze: the first that applies) and, in
+  `until`, when games are allowed again, to the minute: the end of the break
+  or of the freeze, the later of the two, then midnight if
   today's limit is used up, then the window's next opening if it is closed
   by then. So a break that would end after the window closed says the next
   opening. Under the manual lock, and in a break with no end, there is no
@@ -251,10 +254,11 @@ Three buttons change the lock by hand, and they too take an admin:
 
 The sessions stay in the statistics as they were. The page shows admins,
 at its top, the one that changes the lock: END BREAK in a break, RESET
-TODAY at the daily limit, START BREAK while unlocked; none under the
-manual lock or outside the window, which none of them would lift. A press
+TODAY at the daily limit, START BREAK while unlocked, END FREEZE during a
+freeze (when there is no PAUSE); none under the manual lock or outside the
+window, which none of them would lift. A press
 done says so in a toast: "Break over: unlocked", "Today's playtime reset",
-"Break started, until 15:30" (or "until END BREAK").
+"Break started, until 15:30" (or "until END BREAK"), "Freeze over".
 
 ### Said from the TV
 
@@ -267,6 +271,7 @@ English, over the game's sound:
 | the warning | "10 minutes left. Then it is time for a break of 2 hours." Before the daily limit, "Then no more games today."; before the window closes, "Then it is time to stop." |
 | the running game is stopped | "Time is up. 2 hours of break now. You can play again at 3 30." At the daily limit, "That's all for today. You can play again tomorrow."; in a break with no end, "Time is up. A break now." |
 | a game is launched while locked | "No games now. You can play again at 3 30." |
+| a yell, with the yell guard on | "Too loud. Quieter, please. Warning 1 of 3.", then "Too loud. The game is frozen for 2 minutes."; see [The microphone](#the-microphone-1) |
 
 The time is the lock's `until`, "tomorrow" when it is on a later day; the
 manual lock and a break with no end name none. Any text-to-speech engine
@@ -298,10 +303,39 @@ Different limits on different days are an automation that sets
 
 ### The microphone
 
-Watch mode listens, through a DualSense's microphone, for a sustained loud
+The box listens, through a DualSense's microphone, for a sustained loud
 noise: a yell. When it hears one, a warning triangle shows on the TV for 6
 seconds, Home Assistant counts it, and fires the event `batocera_yell`.
-There is no voice and no stop yet: it warns, it does not act.
+
+`select.arcade_yell_guard` says what else happens. In "Watch only", the
+default, nothing: use it to set the threshold. "On" climbs a ladder by the
+yells of today, said on the TV once the box has a [voice](#said-from-the-tv):
+
+| Yell of the day | What happens |
+|-----------------|--------------|
+| 1, 2, 3 | a warning: "Too loud. Quieter, please. Warning 1 of 3."; the third, "Too loud. Last warning: next time the game stops." |
+| 4, 5, 6, 7 | the game is frozen for 1, 2, 5, 10 minutes: "Too loud. The game is frozen for 1 minute." |
+| 8 and on | frozen for 15 minutes each |
+
+A frozen game is stopped where it is, not quit, under a countdown; it goes
+on when the time is over, and the TV says "You can play again. No yelling,
+please, or the game stops again." With no game running the countdown shows
+all the same, and no game starts until it ends ("Too loud. No games for 2
+minutes."). Meanwhile `binary_sensor.arcade_locked` is on with reason
+`yell`, and launch and pause are refused. An admin ends it early with
+`button.arcade_end_freeze`. The frozen minutes are not play: the daily
+limit, the play block and the high scores count without them, and while
+the game stays frozen they are no break either. A game quit during a freeze
+ends there: the freeze runs on and no game starts until it ends, and from
+the quit on it is time without games, which counts towards a break like any
+other.
+
+While something else keeps the games off (a break, the daily limit, the
+window, the manual lock), a yell is only counted: nothing is said and
+nothing is frozen.
+
+The count starts over at midnight, with Reset yells, and when the mode
+changes.
 
 What it needs:
 
@@ -314,9 +348,10 @@ What it needs:
 - `libopus` and a Wayland compositor with the layer shell, which Batocera
   ships.
 
-To turn it on, enable the four entities of the box, disabled until enabled
+To turn it on, enable the six entities of the box, disabled until enabled
 (`switch.arcade_microphone`, `number.arcade_yell_threshold`,
-`sensor.arcade_yells_today` and `button.arcade_reset_yells`, under
+`sensor.arcade_yells_today`, `button.arcade_reset_yells`,
+`select.arcade_yell_guard` and `button.arcade_end_freeze`, under
 [Entities](#entities)), pick the pads in "Listening pads" in the
 integration's options, and turn Microphone on. The options offer
 the DualSense pads the box has seen, and have no "Listening pads" before the
@@ -325,7 +360,8 @@ minute.
 
 Deleting the box from the integration turns its microphone off; while Home
 Assistant is down or the entry disabled, the box keeps listening.
-Microphone, the threshold and Reset yells take an admin, as the limits do.
+Microphone, the threshold, the yell guard, Reset yells and End freeze take
+an admin, as the limits do.
 
 `number.arcade_yell_threshold` sets the loudness in dBFS, from -40 to -10,
 -25 by default; lower is more sensitive. It is a yell when 8 of the last 12
@@ -339,8 +375,9 @@ in the `pads` attribute of `switch.arcade_microphone` is `busy`.
 numbers leave the reader, and `ha-batocera-mic.log` holds one line of them a
 second.
 
-The event carries `entry_id`, `name`, `action` (`detected`), `count` (the
-yells of today), `pad`, `levels` (the last readings in dBFS, `null` for
+The event carries `entry_id`, `name`, `action` (`detected` in "Watch only"
+and while something else locks the box, else `warning` or `freeze`), `count` (the yells of today), `minutes` (of the
+freeze, else `null`), `pad`, `levels` (the last readings in dBFS, `null` for
 silence) and `threshold`:
 
 ```yaml
@@ -378,9 +415,11 @@ For a box named "Arcade":
 | `button.arcade_reset_playtime_today` | today's playtime counts from now |
 | `switch.arcade_microphone` | listens for yells through the pads picked in the options; attributes `pads`: each picked pad's `id`, `name`, `battery` and `state` (as in [`mic_state`](docs/internals.md#mqtt-topics), `absent` when the box does not list it), `state`: `listening` while every picked pad listens, else the state of the first that does not, `off` while the switch is off, no pad is picked or the box is away, `battery`: the lowest of the picked pads, `driver`: `ok` or `stock`; disabled until enabled |
 | `number.arcade_yell_threshold` | the loudness of a yell, -40 to -10 dBFS, -25 by default; disabled until enabled |
-| `sensor.arcade_yells_today` | the yells heard since local midnight; attribute `last`: when the latest was heard; disabled until enabled |
+| `sensor.arcade_yells_today` | the yells heard since local midnight; attributes `last`: when the latest was heard, `next`: what the next one brings, `warning` or minutes of freeze, `null` in "Watch only"; disabled until enabled |
 | `button.arcade_reset_yells` | today's yells start over from zero; disabled until enabled |
-| `binary_sensor.arcade_locked` | on while games are not allowed; attributes `reason`: `manual`, `window`, `limit` or `break`, and `until`: when they are allowed again |
+| `select.arcade_yell_guard` | "Watch only" (`watch`, the default) counts the yells, "On" (`on`) warns and freezes; disabled until enabled |
+| `button.arcade_end_freeze` | thaws a frozen game early; available while one is; disabled until enabled |
+| `binary_sensor.arcade_locked` | on while games are not allowed; attributes `reason`: `manual`, `window`, `limit`, `break` or `yell` (a freeze, when nothing else locks), and `until`: when they are allowed again |
 
 The entities that mirror the box become unavailable when it is unreachable,
 and the media player shows "off" after a clean shutdown. Playtime and limits

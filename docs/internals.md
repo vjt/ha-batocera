@@ -501,6 +501,30 @@ While the box shuts down, a launch or another shutdown answers
 a game that starts anyway is quit. A daemon from before shutdowns answers
 `bad_request`, and Home Assistant says it must be updated.
 
+## The yell guard in Home Assistant
+
+Home Assistant decides, the box obeys. It counts the yells of today and, with
+`select.<box>_yell_guard` on `on` and no other lock, takes the ladder's
+step: a sentence (`say`), or the `freeze` request, the sentence following its
+answer. A freeze
+refused or not answered is a line in the log, and the yell stays counted.
+
+Of a freeze Home Assistant believes only the box's `frozen` topic. While its
+`until` is to come the box is locked with reason `yell`, unless another
+reason applies: then that one shows, and acts as ever. For `yell` alone
+nothing goes out on `lock` or `cmd`: the box refuses launches and thaws by
+its own timer, and a retained lock could outlast the freeze. `until` turning
+empty with no other lock is the thaw that is said. The broker keeps the
+`until` of a box that is gone (a power cut): while `availability` says so no
+freeze is believed, and a box that is back says `frozen` again.
+
+A session's frozen intervals (`frozen.session`, then `last_session.frozen`)
+are not play: the daily limit, the play block and the statistics count
+without them. In the session log they are a seventh column, only for sessions
+that have one. The running session's intervals are also kept in the store,
+for after a restart: the retained topics come in no order, and a game told
+before its freezes would fill a limit.
+
 ## Play statistics
 
 The page's high scores come from Home Assistant, through the
@@ -511,7 +535,8 @@ the last 30 days come from the sessions Home Assistant keeps, in its own
 store (`batocera.<entry_id>.sessions`, removed with the box): each
 `last_session` the box sends, by start and end, system, game id and name,
 and the game the box was playing when it went away (a power cut, the
-network), ended then and marked cut. Sessions never overlap on a box: one
+network), ended then and marked cut; with each, when it was frozen, which no
+figure counts as played. Sessions never overlap on a box: one
 that overlaps a kept session replaces it, so a `last_session` seen again
 is kept once, and the full session replaces its cut. Sessions are kept for
 400 days. The log starts with the version that keeps it: there is nothing
