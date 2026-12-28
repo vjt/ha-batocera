@@ -572,7 +572,7 @@ is faked: they never connect anywhere.
 
 ```sh
 docker run --rm -v "$PWD":/src:ro python:3.14-slim sh -c '
-  pip install -q pytest-homeassistant-custom-component asyncssh==2.24.0 &&
+  pip install -q pytest-homeassistant-custom-component asyncssh==2.24.0 "habluetooth<10" &&
   cp -r /src /repo && cd /repo && python -m pytest -p no:cacheprovider'
 ```
 
