@@ -1,5 +1,5 @@
-"""What is said on the box before a stop and at it: the sentences, and
-their way from a text-to-speech engine to the box's audio output.
+"""What is said on the box before a stop, at it, and of yells: the
+sentences, and their way from a text-to-speech engine to the box's audio output.
 
 Home Assistant makes the audio with the voice picked in the integration's
 options, the daemon plays it (the say topic, see docs/internals.md)."""
@@ -79,6 +79,19 @@ def time_up(reason: str, pause: int, until: datetime | None, now: datetime) -> s
 def no_games(until: datetime | None, now: datetime) -> str:
     """A game was launched under a lock."""
     return _sentences("No games now.", again(until, now))
+
+
+def too_loud(count: int, warnings: int) -> str:
+    """The count-th of the warnings that come before a freeze."""
+    if count < warnings:
+        return f"Too loud. Quieter, please. Warning {count} of {warnings}."
+    return "Too loud. Last warning: next time the game stops."
+
+
+def frozen(minutes: int, game: bool) -> str:
+    """A freeze began; game is whether there was one to stop."""
+    what = "The game is frozen" if game else "No games"
+    return f"Too loud. {what} for {spoken_span(minutes)}."
 
 
 def thawed() -> str:

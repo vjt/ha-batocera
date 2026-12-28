@@ -130,6 +130,16 @@
       "description": "The hid-playstation driver on {name} reads a DualSense's microphone reports as stick and button input, so ha-batocera does not turn the microphone on. It needs a kernel with the patch \"HID: playstation: ignore DualSense Bluetooth microphone reports\"; {url} has it.\n\nThis issue goes away by itself once the box reports such a driver, or when Microphone is turned off."
     }
   },
+  "entity": {
+    "select": {
+      "yell_mode": {
+        "state": {
+          "watch": "Watch only",
+          "on": "On"
+        }
+      }
+    }
+  },
   "options": {
     "step": {
       "init": {

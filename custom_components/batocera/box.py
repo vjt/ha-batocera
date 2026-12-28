@@ -63,6 +63,12 @@ INTERFACE = re.compile(r"^[\w.:-]{1,15}$")
 YELL_THRESHOLD = -25
 YELL_NEED = 8
 YELL_WINDOW = 12
+# The yell guard's ladder, by the yells of today: so many spoken warnings,
+# then freezes of so many minutes, the last one for every yell after it.
+YELL_WARNINGS = 3
+YELL_FREEZES = (1, 2, 5, 10, 15)
+# watch counts the yells, on climbs the ladder.
+YELL_MODES = ("watch", "on")
 PAD_STATES = ("listening", "muted", "off", "absent", "busy", "failed")
 PAD_NAME_MAX = 64
 
@@ -165,6 +171,13 @@ def _yell(text: str) -> dict[str, Any] | None:
     ):
         return None
     return {"at": when, "pad": pad, "levels": levels, "threshold": threshold}
+
+
+def yell_step(count: int) -> int:
+    """What today's count-th yell brings: minutes of freeze, 0 a warning."""
+    if count <= YELL_WARNINGS:
+        return 0
+    return YELL_FREEZES[min(count - YELL_WARNINGS, len(YELL_FREEZES)) - 1]
 
 
 class BoxError(Exception):
@@ -492,6 +505,7 @@ class Box:
         # that counts. mic_state is what the box reports, None until it does.
         self.mic_on = False
         self.yell_threshold = YELL_THRESHOLD
+        self.yell_mode = "watch"
         self.mic_state: dict[str, Any] | None = None
         # The yells heard today, and the time of the last one heard.
         self.yell_count = 0
@@ -514,6 +528,7 @@ class Box:
             self.mic_on = data.get("mic_on", False)  # older stores have none
             self.yell_threshold = data.get("yell_threshold", YELL_THRESHOLD)
             self.yell_count = data.get("yell_count", 0)  # older stores have none
+            self.yell_mode = data.get("yell_mode", "watch")
             if data.get("yell_last"):
                 self.yell_last = dt_util.parse_datetime(data["yell_last"])
             self.yell_pad = data.get("yell_pad")
@@ -696,8 +711,9 @@ class Box:
             self._say(speech.thawed())
 
     def _on_yell(self, text: str) -> None:
-        """A yell the box heard: counted and fired as an event, while the
-        microphone is on. A malformed one, one delivered again (the same time
+        """A yell the box heard: counted, fired as an event and, with the
+        yell guard on, answered with the ladder's step, while the microphone
+        is on. A malformed one, one delivered again (the same time
         and pad as the last counted) and one heard with the microphone off are
         dropped."""
         if not self.mic_on or (yell := _yell(text)) is None:
@@ -709,19 +725,43 @@ class Box:
         self.yell_count += 1
         self.yell_last, self.yell_pad = at, yell["pad"]
         self._save()
+        # Under another lock there are no games to stop or to refuse.
+        climbs = self.yell_mode == "on" and self.lock_reason in (None, "yell")
+        minutes = yell_step(self.yell_count) if climbs else None
+        if minutes is None:
+            action = "detected"
+        else:
+            action = "freeze" if minutes else "warning"
         self.hass.bus.async_fire(
             EVENT_YELL,
             {
                 "entry_id": self.entry_id,
                 "name": self.name,
-                "action": "detected",
+                "action": action,
                 "count": self.yell_count,
+                "minutes": minutes or None,
                 "pad": yell["pad"],
                 "levels": yell["levels"],
                 "threshold": yell["threshold"],
             },
         )
         self._update()
+        if minutes:
+            self.entry.async_create_background_task(
+                self.hass, self._async_freeze_for_yells(minutes), "batocera freeze"
+            )
+        elif minutes == 0:
+            self._say(speech.too_loud(self.yell_count, YELL_WARNINGS))
+
+    async def _async_freeze_for_yells(self, minutes: int) -> None:
+        """The ladder's freeze, said once the box has done it. One it refuses
+        or does not answer is a line in the log: the yell stays counted."""
+        try:
+            answer = await self.async_freeze(minutes)
+        except BoxError as err:
+            _LOGGER.warning("%s: the box did not freeze: %s", self.name, err.reason)
+            return
+        self._say(speech.frozen(minutes, answer.get("game") is True))
 
     @callback
     def _on_catalog(self, msg: ReceiveMessage) -> None:
@@ -955,6 +995,19 @@ class Box:
         self.yell_count = 0
         self._save()
         self._update()
+
+    def yell_next(self) -> int | str | None:
+        """What the next yell brings: "warning" or minutes of freeze; None
+        while the yell guard only watches."""
+        if self.yell_mode != "on":
+            return None
+        return yell_step(self.yells_today() + 1) or "warning"
+
+    def set_yell_mode(self, mode: str) -> None:
+        """A new mode starts the ladder over."""
+        if mode != self.yell_mode:
+            self.yell_mode = mode
+            self.reset_yells()
 
     def playtime(self) -> float:
         """Seconds played today, the running session included."""
@@ -1263,6 +1316,7 @@ class Box:
             "mic_on": self.mic_on,
             "yell_threshold": self.yell_threshold,
             "yell_count": self.yell_count,
+            "yell_mode": self.yell_mode,
             "yell_last": self.yell_last.isoformat() if self.yell_last else None,
             "yell_pad": self.yell_pad,
             "play_block": self.play_block,
