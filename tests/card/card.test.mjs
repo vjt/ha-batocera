@@ -17,7 +17,7 @@ const ENTITIES = {
   limit: "number.arcade_daily_limit", manual: "switch.arcade_manual_lock",
   screen: "image.arcade_screen", shutdown: "button.arcade_shut_down", power_on: "button.arcade_power_on",
   new_block: "button.arcade_new_play_block", reset_playtime: "button.arcade_reset_playtime_today",
-  start_break: "button.arcade_start_break",
+  start_break: "button.arcade_start_break", end_freeze: "button.arcade_end_freeze",
 };
 const s = (state, attributes = {}) => ({ state, attributes, last_changed: new Date().toISOString() });
 
@@ -513,6 +513,60 @@ test("a break: the toast says until when, once the lock does", async () => {
   assert.equal(t.toasts[2], "Break started, until END BREAK");
   assert.equal(t.text(".banner .note"), "BREAK UNTIL END BREAK");
   assert.deepEqual(more(t), [".block"]);
+});
+
+// --- frozen: the kids yelled -----------------------------------------
+
+const FROZEN = lockedFor("yell", "2026-03-02T15:32:00+01:00");
+const BANNER = "TOO LOUD — FROZEN UNTIL 15:32";
+const THAW = { "button.arcade_end_freeze": s("unknown") };
+
+test("frozen in a game: until when, over it; no pause, quit stays", async () => {
+  const t = await mount(playingStates({}, { ...MORE, ...THAW, ...FROZEN }));  // may play, not an admin
+  assert.equal(t.text(".title"), "Sonic the Hedgehog");
+  assert.ok(t.shown(".banner"));
+  assert.equal(t.text(".banner .big"), BANNER);
+  assert.equal(t.text(".banner .note"), "");
+  assert.ok(t.shown(".ctl") && t.shown(".kill"));
+  assert.ok(!t.shown(".pause") && !t.shown(".thaw"));
+  assert.deepEqual(more(t), []);
+  await t.set(playingStates({}, { ...MORE, ...THAW }));  // thawed: the lock's reason is null
+  assert.ok(!t.shown(".banner"));
+  assert.ok(t.shown(".pause") && t.shown(".kill") && !t.shown(".thaw"));
+});
+
+test("frozen: an admin ends the freeze", async () => {
+  const t = await mount(playingStates({}, { ...MORE, ...THAW, ...FROZEN }), { admin: true });
+  assert.ok(t.shown(".thaw") && t.shown(".kill") && !t.shown(".pause"));
+  assert.deepEqual(more(t), []);
+  assert.equal(t.text(".thaw"), "▶ END FREEZE");
+  t.$(".thaw").click();
+  await flush();
+  assert.deepEqual(t.sent(), [["button", "press", { entity_id: "button.arcade_end_freeze" }]]);
+  assert.deepEqual(t.toasts, ["Freeze over"]);
+  await t.set(idleStates({ ...THAW, ...FROZEN }));  // no game, still frozen
+  assert.ok(t.shown(".ctl") && t.shown(".thaw"));
+  // Not offered: unavailable, its entity disabled, or another lock.
+  await t.set(idleStates({ "button.arcade_end_freeze": s("unavailable"), ...FROZEN }));
+  assert.ok(!t.shown(".ctl") && !t.shown(".thaw"));
+  await t.set(idleStates(FROZEN));
+  assert.ok(!t.shown(".thaw"));
+  await t.set(idleStates({ ...THAW, ...lockedFor("limit") }));
+  assert.ok(!t.shown(".thaw"));
+  await t.set(idleStates(THAW));
+  assert.ok(!t.shown(".thaw"));
+});
+
+test("frozen with no game: the same banner, and a tile says why it cannot start", async () => {
+  const t = await mount(idleStates(FROZEN));
+  assert.equal(t.text(".banner .big"), BANNER);
+  await t.open("Sega Mega Drive");
+  await t.open("Sonic the Hedgehog");
+  assert.ok(t.$(".start").disabled);
+  assert.equal(t.text(".smsg"), BANNER);
+  await t.set(idleStates());
+  assert.equal(t.text(".banner .big"), "INSERT COIN");
+  assert.ok(!t.$(".start").disabled);
 });
 
 // --- browsing ---------------------------------------------------------
