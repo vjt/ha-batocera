@@ -45,6 +45,7 @@ ROLES = {
     "new_block": ("button", "new_block"),
     "reset_playtime": ("button", "reset_playtime"),
     "start_break": ("button", "start_break"),
+    "end_freeze": ("button", "end_freeze"),
 }
 
 

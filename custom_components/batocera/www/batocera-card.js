@@ -9,7 +9,8 @@
 //              started: sensor.arcade_session_start, shutdown: button.arcade_shut_down,
 //              power_on: button.arcade_power_on, new_block: button.arcade_new_play_block,
 //              reset_playtime: button.arcade_reset_playtime_today,
-//              start_break: button.arcade_start_break, ...}
+//              start_break: button.arcade_start_break,
+//              end_freeze: button.arcade_end_freeze, ...}
 // What it shows comes from those entities; what it does goes through the
 // media player's services and the power buttons, which check the user's
 // rights and the limits again. Missing roles are simply not shown.
@@ -40,6 +41,9 @@ const STRINGS = {
   resetTodayDone: "Today's playtime reset",
   breakStarted: (time) => `Break started, until ${time}`,
   breakStartedOpen: "Break started, until END BREAK",
+  endFreeze: "▶ END FREEZE",
+  endFreezeTitle: "Let the frozen game go on now",
+  endFreezeDone: "Freeze over",
   powerOn: "⏻ POWER ON",
   waking: "⏻ WAKING…",
   offline: "OFFLINE",
@@ -52,6 +56,7 @@ const STRINGS = {
     break: "BREAK UNTIL END BREAK",  // one with no end
   },
   breakUntil: (time) => `BREAK UNTIL ${time}`,
+  frozenUntil: (time) => `TOO LOUD — FROZEN UNTIL ${time}`,
   insertCoin: "INSERT COIN",
   insertCoinNote: "PICK A GAME",
   paused: "PAUSED",
@@ -178,17 +183,18 @@ const clock = (seconds) => {
 };
 // 1:05 for 65 minutes, for the time left.
 const hm = (minutes) => `${Math.floor(minutes / 60)}:${pad(minutes % 60)}`;
-// When a break ends: the lock's "until" as it is written, in Home
-// Assistant's time zone, whatever the browser's is. "" in no break.
-const breakEnd = (lock) => {
-  const { reason, until } = lock.attributes;
-  const time = reason === "break" && /T(\d\d:\d\d)/.exec(until || "");
+// When a break or a freeze ends: the lock's "until" as it is written, in
+// Home Assistant's time zone, whatever the browser's is. "" with no end.
+const lockEnd = (lock) => {
+  const time = /T(\d\d:\d\d)/.exec(lock.attributes.until || "");
   return time ? time[1] : "";
 };
-// Why the box is locked. A break says until when.
+// Why the box is locked. A break and a freeze say until when.
 const lockNote = (lock) => {
-  const time = breakEnd(lock);
-  return time ? STRINGS.breakUntil(time) : STRINGS.lockReasons[lock.attributes.reason] || "";
+  const { reason } = lock.attributes;
+  const until = { break: STRINGS.breakUntil, yell: STRINGS.frozenUntil }[reason];
+  const time = until && lockEnd(lock);
+  return time ? until(time) : STRINGS.lockReasons[reason] || "";
 };
 // 1h 05m or 25m, for the time a game was played in all.
 const duration = (seconds) => {
@@ -721,6 +727,7 @@ class BatoceraCard extends HTMLElement {
             <button class="block" type="button" title="${STRINGS.newBlockTitle}">${STRINGS.newBlock}</button>
             <button class="today" type="button" title="${STRINGS.resetTodayTitle}">${STRINGS.resetToday}</button>
             <button class="break" type="button" title="${STRINGS.startBreakTitle}">${STRINGS.startBreak}</button>
+            <button class="thaw" type="button" title="${STRINGS.endFreezeTitle}">${STRINGS.endFreeze}</button>
             <button class="power" type="button"></button>
           </div>
         </header>
@@ -772,7 +779,7 @@ class BatoceraCard extends HTMLElement {
       wrap: $(".wrap"), cover: $(".cover"), img: $(".cover img"), title: $(".title"), sub: $(".sub"),
       shot: $(".shot"), shotImg: $(".shot img"), zoom: $(".zoom"), zoomImg: $(".zoom img"),
       clock: $(".clock"), label: $(".clock .label"), left: $(".clock .left"), ctl: $(".ctl"),
-      pause: $(".pause"), kill: $(".kill"), block: $(".block"), today: $(".today"), brk: $(".break"), power: $(".power"), banner: $(".banner"), big: $(".banner .big"),
+      pause: $(".pause"), kill: $(".kill"), block: $(".block"), today: $(".today"), brk: $(".break"), thaw: $(".thaw"), power: $(".power"), banner: $(".banner"), big: $(".banner .big"),
       note: $(".banner .note"), back: $(".back"), where: $(".where"), wt: $(".where .wt"), count: $(".where .count"), tabs: $(".tabs"),
       filters: $(".filters"), reset: $(".filters .reset"),
       search: $(".search"), status: $(".status"), statusBig: $(".status .big"),
@@ -788,6 +795,7 @@ class BatoceraCard extends HTMLElement {
     this.$.block.addEventListener("click", () => this._press("new_block"));
     this.$.today.addEventListener("click", () => this._press("reset_playtime"));
     this.$.brk.addEventListener("click", () => this._press("start_break"));
+    this.$.thaw.addEventListener("click", () => this._press("end_freeze"));
     this.$.back.addEventListener("click", () => this._back());
     this.$.tabs.addEventListener("click", (e) => {
       const tab = e.target.closest("button");
@@ -1851,7 +1859,8 @@ class BatoceraCard extends HTMLElement {
     Promise.resolve(this._hass.callService("button", "press", { entity_id: this._config.entities[role] }))
       .then(() => {
         if (role !== "start_break") {
-          this._toast(role === "new_block" ? STRINGS.newBlockDone : STRINGS.resetTodayDone);
+          this._toast({ new_block: STRINGS.newBlockDone, reset_playtime: STRINGS.resetTodayDone,
+            end_freeze: STRINGS.endFreezeDone }[role]);
           return;
         }
         this._breaking = { before };
@@ -1866,7 +1875,7 @@ class BatoceraCard extends HTMLElement {
     if (!this._breaking || lock === this._breaking.before) return;
     this._breaking = undefined;
     if (!lock || lock.state !== "on" || lock.attributes.reason !== "break") return;
-    const time = breakEnd(lock);
+    const time = lockEnd(lock);
     this._toast(time ? STRINGS.breakStarted(time) : STRINGS.breakStartedOpen);
   }
 
@@ -1948,8 +1957,9 @@ class BatoceraCard extends HTMLElement {
     // time, and Power on only once it knows how to wake the box). For
     // admins, who set the limits, the one button that changes the lock: a
     // new play block in a break, a new day of play at the daily limit, a
-    // break while unlocked; none under the manual lock or outside the
-    // window, which none of them would lift.
+    // break while unlocked, the end of a freeze while frozen; none under the
+    // manual lock or outside the window, which none of them would lift. A
+    // frozen game has no pause: the box refuses it.
     const control = !!this._control && playing;
     const usable = (role) => {
       const button = this._state(role);
@@ -1964,11 +1974,14 @@ class BatoceraCard extends HTMLElement {
     const block = admin && why === "break" && usable("new_block");
     const today = admin && why === "limit" && usable("reset_playtime");
     const brk = admin && !!lock && lock.state === "off" && usable("start_break");
-    this.$.ctl.classList.toggle("hidden", !control && !power && !block && !today && !brk);
+    const frozen = why === "yell";
+    const thaw = admin && frozen && usable("end_freeze");
+    this.$.ctl.classList.toggle("hidden", !control && !power && !block && !today && !brk && !thaw);
     this.$.block.classList.toggle("hidden", !block);
     this.$.today.classList.toggle("hidden", !today);
     this.$.brk.classList.toggle("hidden", !brk);
-    this.$.pause.classList.toggle("hidden", !control);
+    this.$.thaw.classList.toggle("hidden", !thaw);
+    this.$.pause.classList.toggle("hidden", !control || frozen);
     this.$.kill.classList.toggle("hidden", !control);
     const pause = this.$.pause;
     if (state === "paused") {
@@ -2001,6 +2014,8 @@ class BatoceraCard extends HTMLElement {
     let kind = "";
     if (!online) {
       [big, note, kind] = [STRINGS.offline, STRINGS.offlineNote, "offline"];
+    } else if (frozen) {  // the game is not over: it goes on at the thaw
+      [big, kind] = [lockNote(lock), "locked"];
     } else if (locked) {
       [big, note, kind] = [STRINGS.locked, lockNote(lock), "locked"];
     } else if (!playing) {

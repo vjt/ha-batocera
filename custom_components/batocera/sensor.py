@@ -84,6 +84,9 @@ class YellsToday(BatoceraEntity, SensorEntity):
         return self.box.yells_today()
 
     @property
-    def extra_state_attributes(self) -> dict[str, str | None]:
+    def extra_state_attributes(self) -> dict[str, int | str | None]:
         last = self.box.yell_last
-        return {"last": dt_util.as_local(last).isoformat() if last else None}
+        return {
+            "last": dt_util.as_local(last).isoformat() if last else None,
+            "next": self.box.yell_next(),
+        }

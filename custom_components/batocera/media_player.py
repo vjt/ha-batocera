@@ -37,7 +37,7 @@ from .entity import LiveEntity
 LAUNCH_TIMEOUT = 40
 # The daemon's refusals that have a message of their own.
 LAUNCH_ERRORS = ("busy", "es_unreachable", "locked", "shutting_down", "timeout", "unknown_game")
-PAUSE_ERRORS = ("not_playing", "not_pausable", "timeout")
+PAUSE_ERRORS = ("frozen", "not_playing", "not_pausable", "timeout")
 
 STATES = {
     "playing": MediaPlayerState.PLAYING,

@@ -16,7 +16,19 @@ from custom_components.batocera.box import Block, play_block
 from custom_components.batocera.stats import Session
 
 from conftest import MARIO, NOW, TOPIC, publish_catalog
-from test_entities import advance, back_idle, call, end, fire, play, playtime, published, session
+from test_entities import (
+    advance,
+    ago,
+    back_idle,
+    call,
+    end,
+    fire,
+    play,
+    playtime,
+    published,
+    report_frozen,
+    session,
+)
 from test_launch import launch
 
 MINUTE = timedelta(minutes=1)
@@ -307,3 +319,18 @@ async def test_settings_changed_in_a_break(hass, mqtt_mock, setup):
     assert lock(hass)[0]
     await call(hass, "number", "set_value", "number.arcade_play_block", value=0)
     assert lock(hass) == (False, None, None)
+
+
+@pytest.mark.parametrize(("frozen", "minutes_left"), [((-20, -10), 15), ((-20, -5), 20)])
+async def test_a_block_does_not_count_the_freeze(hass, mqtt_mock, setup, frozen, minutes_left):
+    """The second freeze is longer than the break: it starts no new block."""
+    await rule(hass)
+    await report_frozen(hass, ago(*frozen))
+    await play(hass, minutes_ago=25)
+    assert left(hass) == minutes_left
+
+
+def test_a_freeze_is_neither_play_nor_a_break():
+    frozen = ((at(10), at(30)),)
+    sessions = [Session(at(0), at(40), "megadrive", None, "Sonic", frozen=frozen)]
+    assert play_block(sessions, 30 * MINUTE, 10 * MINUTE, at(40)) == Block(20 * 60, None)

@@ -356,7 +356,7 @@ async def test_a_yell_counts_and_fires_the_event(hass, mqtt_mock, setup):
     assert count(hass) == 1
     assert [e.data for e in events] == [{
         "entry_id": setup.entry_id, "name": "Arcade", "action": "detected", "count": 1,
-        "pad": GREY, "levels": [-15.0] * 8, "threshold": -25}]
+        "minutes": None, "pad": GREY, "levels": [-15.0] * 8, "threshold": -25}]
     assert hass.states.get(YELLS).attributes["last"] == "2026-03-02T10:00:05-08:00"
 
 

@@ -24,13 +24,15 @@ def at(text: str) -> datetime:
     return dt_util.parse_datetime(text)  # type: ignore[return-value]
 
 
-async def ended(hass, start, end, game="Sonic the Hedgehog", system="megadrive", gid=SONIC):
+async def ended(hass, start, end, game="Sonic the Hedgehog", system="megadrive", gid=SONIC, frozen=()):
     """last_session, as the daemon sends it when a game ends."""
     session = {"game": game, "system": system, "emulator": "libretro",
                "started_at": start.isoformat(), "ended_at": end.isoformat(),
                "seconds": round((end - start).total_seconds())}
     if gid:
         session["game_id"] = gid
+    if frozen:
+        session["frozen"] = [[a.isoformat(), b.isoformat()] for a, b in frozen]
     fire(hass, "last_session", json.dumps(session))
     await hass.async_block_till_done()
 
@@ -280,3 +282,77 @@ async def test_removing_the_box_removes_its_log(
     await hass.config_entries.async_remove(setup.entry_id)
     await hass.async_block_till_done()
     assert key not in hass_storage
+
+
+def span(start, end):
+    """Minutes after 10:00."""
+    ten = at("2026-03-02T10:00:00-08:00")
+    return ten + start * MINUTE, ten + end * MINUTE
+
+
+@pytest.mark.parametrize(
+    ("frozen", "first", "last", "minutes"),
+    [
+        ((), None, None, 60),
+        (((10, 20),), None, None, 50),
+        (((10, 20),), 15, None, 40),  # across the first instant
+        (((-20, -10), (70, 80)), None, None, 60),  # wholly outside
+        (((20, 90),), None, 30, 20),  # still frozen at the last instant
+        (((10, 20), (30, 35)), None, None, 45),
+        (((10, 20),), 80, None, 0),  # nothing of the session in the range
+        (((0, 60), (0, 60)), None, None, 0),  # never negative
+    ],
+)
+def test_the_play_of_a_session(frozen, first, last, minutes):
+    from custom_components.batocera.stats import Session
+
+    session = Session(
+        *span(0, 60), "nes", None, "Game", frozen=tuple(span(*f) for f in frozen)
+    )
+    start = span(0, 0)[0]
+    bounds = [None if m is None else start + m * MINUTE for m in (first, last)]
+    assert session.play(*bounds) == minutes * MINUTE
+
+
+def test_what_is_no_frozen_interval_is_left_out():
+    from custom_components.batocera.stats import frozen_spans
+
+    good = [span(10, 20), span(30, 40)]
+    pairs = [[a.isoformat(), b.isoformat()] for a, b in good]
+    bad = [
+        ["2026-03-02T10:00:00", "2026-03-02T10:05:00"],  # naive
+        ["2026-13-02T10:00:00-08:00", "2026-03-02T10:05:00-08:00"],
+        [pairs[0][1], pairs[0][0]],  # backwards
+        [pairs[0][0]],
+        [1, 2],
+        "no",
+        None,
+    ]
+    assert frozen_spans([pairs[1], *bad, pairs[0]]) == tuple(good)
+    for garbage in (None, {}, "[]", 3):
+        assert frozen_spans(garbage) == ()
+
+
+def test_rows_with_and_without_a_freeze():
+    """Six columns without one, as before: an older version reads them."""
+    from custom_components.batocera.stats import Session, _session
+
+    plain = Session(*span(0, 60), "nes", None, "Game")
+    frozen = Session(*span(0, 60), "nes", None, "Game", frozen=(span(10, 20),))
+    assert len(plain.row()) == 6
+    assert len(frozen.row()) == 7
+    assert _session(plain.row()) == plain
+    assert _session(json.loads(json.dumps(frozen.row()))) == frozen
+
+
+async def test_a_freeze_across_midnight(hass, mqtt_mock, setup, hass_ws_client):
+    frozen = (at("2026-03-01T23:50:00-08:00"), at("2026-03-02T00:10:00-08:00"))
+    await ended(
+        hass, at("2026-03-01T23:30:00-08:00"), at("2026-03-02T00:20:00-08:00"), frozen=[frozen]
+    )
+    result = await stats(hass, hass_ws_client, setup)
+    assert result["days"][-2] == {"date": "2026-03-01", "seconds": {"megadrive": 1200}}
+    assert result["days"][-1] == {"date": "2026-03-02", "seconds": {"megadrive": 600}}
+    assert board(result, "today") == [("Sonic the Hedgehog", 600, 1)]
+    assert board(result, "month") == [("Sonic the Hedgehog", 1800, 1)]
+    assert hass.states.get("sensor.arcade_playtime_today").state == "10"
