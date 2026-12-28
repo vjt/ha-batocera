@@ -40,7 +40,7 @@ from .const import (
     EVENT_WARNING,
     EVENT_YELL,
 )
-from .stats import Session, SessionLog, frozen_spans
+from .stats import Session, SessionLog, frozen_spans, instant
 from .wake import LIMITED_BROADCAST, ipv4_address, mac_address
 
 _LOGGER = logging.getLogger(__name__)
@@ -116,14 +116,17 @@ def _mic_state(text: str) -> dict[str, Any] | None:
     return {"driver": report["driver"], "opus": report.get("opus") is True, "pads": pads}
 
 
-def _frozen(text: str) -> tuple[tuple[datetime, datetime], ...]:
-    """The running session's frozen intervals, from the daemon's frozen topic
-    (see docs/internals.md); none when the payload does not say."""
+def _frozen(text: str) -> tuple[datetime | None, tuple[tuple[datetime, datetime], ...]]:
+    """The daemon's frozen topic (see docs/internals.md): when the freeze
+    that runs ends, None when none does, and the running session's frozen
+    intervals. What the payload does not say is left out."""
     try:
         report = json.loads(text)
     except ValueError:
-        return ()
-    return frozen_spans(report.get("session")) if isinstance(report, dict) else ()
+        report = None
+    if not isinstance(report, dict):
+        return None, ()
+    return instant(report.get("until")), frozen_spans(report.get("session"))
 
 
 # The daemon keeps a window of 60 levels at most (its WINDOW_MAX).
@@ -417,6 +420,9 @@ class Box:
         self.pausable: bool | None = None  # None: not known
         self.public_web: bool | None = None  # EmulationStation's API open to the network
         self.paused = False
+        # The end of the freeze that runs, as the box says. Not kept: the box
+        # says it again.
+        self.frozen_until: datetime | None = None
         # When the running session was frozen, as the box says. Kept in the
         # store: after a restart the game can be told before its freezes.
         self.frozen_session: tuple[tuple[datetime, datetime], ...] = ()
@@ -626,6 +632,8 @@ class Box:
                 self.session_log.add(replace(cut, cut=True))
             self.online = text == "online"
             self._offline = not self.online
+            if self._offline:  # a box that is gone freezes nothing: it says so again
+                self.frozen_until = None
         elif leaf == "state":
             self.state = text or None
             if self.online:  # the daemon says it again, once back
@@ -648,9 +656,8 @@ class Box:
             self.network = network
             self._save()
         elif leaf == "frozen":
-            if (frozen := _frozen(text)) != self.frozen_session:
-                self.frozen_session = frozen
-                self._save()
+            self._on_frozen(text)
+            return
         elif leaf == "last_session":
             self._count_session(text)
         elif leaf == "lock":  # our own retained message
@@ -671,6 +678,22 @@ class Box:
             # to play, or no longer.
             self._cut = True
         self._update()
+
+    @callback
+    def _on_frozen(self, text: str) -> None:
+        """What the box says of a freeze. One that ends is said, unless
+        another lock keeps the games off."""
+        until, session = _frozen(text)
+        if self._offline:  # the broker keeps the freeze of a box that is gone
+            until = None
+        thawed = self.frozen_until is not None and until is None
+        self.frozen_until = until
+        if session != self.frozen_session:
+            self.frozen_session = session
+            self._save()
+        self._update()
+        if thawed and self.lock_reason is None:
+            self._say(speech.thawed())
 
     def _on_yell(self, text: str) -> None:
         """A yell the box heard: counted and fired as an event, while the
@@ -948,6 +971,20 @@ class Box:
             total += running.play(since).total_seconds()
         return total
 
+    # --- the freeze -----------------------------------------------------
+
+    def is_frozen(self, now: datetime | None = None) -> bool:
+        """Whether a freeze runs: the box's end of it is still to come."""
+        return self.frozen_until is not None and (now or dt_util.now()) < self.frozen_until
+
+    async def async_freeze(self, minutes: int) -> dict[str, Any]:
+        """Have the box freeze the running game; its answer says in "game"
+        whether there was one. Raises BoxError."""
+        return await self.async_request("freeze", seconds=minutes * 60)
+
+    async def async_thaw(self) -> None:
+        await self.async_request("thaw")
+
     # --- limits ---------------------------------------------------------
 
     def set_option(self, name: str, value: int | time | bool) -> None:
@@ -1091,15 +1128,16 @@ class Box:
         return max(0, math.ceil(min(left.values()) / 60)) if left else None
 
     def _allowed_again(self, now: datetime, block: Block | None) -> datetime | None:
-        """When no lock applies any more: after the break (the later end of
-        the earned one and the one started by hand), then after midnight if
-        today's limit is used up, then at the window's next opening. None
-        under the manual lock and in a break with no end, which only a hand
-        lifts."""
+        """When no lock applies any more: after the freeze and the break (the
+        latest of the freeze's end, the earned break's and that of the one
+        started by hand), then after midnight if today's limit is used up, then
+        at the window's next opening. None under the manual lock and in a break
+        with no end, which only a hand lifts."""
         if self.manual_lock or self.break_open:
             return None
         at = now
-        for end in (block.break_until if block else None, self.break_until):
+        earned = block.break_until if block else None
+        for end in (earned, self.break_until, self.frozen_until):
             if end and end > at:
                 at = dt_util.as_local(end)
         if self.daily_limit and at.date() == now.date():
@@ -1140,14 +1178,19 @@ class Box:
             reason = "limit"
         elif left.get("break") == 0:
             reason = "break"
+        elif self.is_frozen(now):
+            reason = "yell"
         else:
             reason = None
-        if reason and not self.lock_reason:
+        # A freeze is the box's own lock: it refuses launches itself and thaws
+        # by its timer, so it is not told the lock, and the game it froze is
+        # not stopped. The other reasons do both.
+        locked = reason not in (None, "yell")
+        if locked and self.lock_reason in (None, "yell"):
             self._locked_since = now
         self.lock_reason = reason
 
-        locked = reason is not None
-        until = self._allowed_again(now, block) if locked else None
+        until = self._allowed_again(now, block) if reason else None
         if until != self.locked_until:
             self.locked_until = until
             self._arm_unlock()

@@ -71,7 +71,7 @@ class Session:
         return row
 
 
-def _instant(value: object) -> datetime | None:
+def instant(value: object) -> datetime | None:
     """An ISO 8601 time that says its zone, None when value is not one."""
     try:
         at = dt_util.parse_datetime(value) if isinstance(value, str) else None
@@ -88,7 +88,7 @@ def frozen_spans(value: object) -> tuple[tuple[datetime, datetime], ...]:
     found = []
     for pair in value:
         if isinstance(pair, list) and len(pair) == 2:
-            start, end = _instant(pair[0]), _instant(pair[1])
+            start, end = instant(pair[0]), instant(pair[1])
             if start and end and start <= end:
                 found.append((start, end))
     return tuple(sorted(found))

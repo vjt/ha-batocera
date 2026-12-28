@@ -36,9 +36,10 @@ class Playing(LiveEntity, BinarySensorEntity):
 
 class Locked(BatoceraEntity, BinarySensorEntity):
     """On while games are not allowed: manual lock, outside the window, over
-    the daily limit, or in the break after a block of play (the "reason"
-    attribute). "until" is when they are allowed again, to the minute; none
-    under the manual lock."""
+    the daily limit, in the break after a block of play, or while the box has
+    a game frozen for yelling (the "reason" attribute). "until" is when they
+    are allowed again, to the minute; none under the manual lock and in a
+    break with no end."""
 
     _attr_icon = "mdi:lock-clock"
 

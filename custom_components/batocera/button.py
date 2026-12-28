@@ -1,5 +1,5 @@
 """Buttons for a Batocera box: stop the game, shut the box down, power it on,
-start a break, and give a new block of play or a new day of it."""
+start a break, give a new block of play or a new day of it, and forgive yells."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ async def async_setup_entry(
             NewBlockButton(box, "new_block", "End break"),
             ResetPlaytimeButton(box, "reset_playtime", "Reset playtime today"),
             ResetYellsButton(box, "reset_yells", "Reset yells"),
+            EndFreezeButton(box, "end_freeze", "End freeze"),
         ]
     )
 
@@ -140,3 +141,25 @@ class ResetYellsButton(BatoceraEntity, ButtonEntity):
     async def async_press(self) -> None:
         await self.box.async_check_admin(self._context)
         self.box.reset_yells()
+
+
+class EndFreezeButton(BatoceraEntity, ButtonEntity):
+    """Thaws a frozen game before its time. Only while one is."""
+
+    _attr_icon = "mdi:snowflake-off"
+    _attr_entity_registry_enabled_default = False
+
+    @property
+    def available(self) -> bool:
+        return self.box.is_frozen()
+
+    async def async_press(self) -> None:
+        await self.box.async_check_admin(self._context)
+        try:
+            await self.box.async_thaw()
+        except BoxError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="thaw_failed",
+                translation_placeholders={"name": self.box.name, "reason": err.reason},
+            ) from err

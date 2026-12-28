@@ -81,6 +81,11 @@ def no_games(until: datetime | None, now: datetime) -> str:
     return _sentences("No games now.", again(until, now))
 
 
+def thawed() -> str:
+    """A freeze is over and games are allowed."""
+    return "You can play again. No yelling, please, or the game stops again."
+
+
 async def async_say(hass: HomeAssistant, box: Box, text: str) -> None:
     """Have the options' voice make text as an MP3, and the box play it.
     A voice that cannot is a line in the log: nothing waits for a sentence."""

@@ -185,6 +185,9 @@
     "locked_break": {
       "message": "{name} is locked: a break until {until}."
     },
+    "locked_yell": {
+      "message": "{name} is frozen until {until}: too loud."
+    },
     "offline": {
       "message": "{name} is not online."
     },
@@ -235,6 +238,12 @@
     },
     "pause_not_pausable": {
       "message": "The game running on {name} cannot be paused."
+    },
+    "pause_frozen": {
+      "message": "The game on {name} is frozen: too loud."
+    },
+    "thaw_failed": {
+      "message": "{name} did not end the freeze: {reason}."
     },
     "pause_timeout": {
       "message": "{name} did not answer about pausing."
