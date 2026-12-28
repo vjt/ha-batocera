@@ -314,8 +314,9 @@ yells of today, said on the TV once the box has a [voice](#said-from-the-tv):
 | Yell of the day | What happens |
 |-----------------|--------------|
 | 1, 2, 3 | a warning: "Too loud. Quieter, please. Warning 1 of 3."; the third, "Too loud. Last warning: next time the game stops." |
-| 4, 5, 6, 7 | the game is frozen for 1, 2, 5, 10 minutes: "Too loud. The game is frozen for 1 minute." |
-| 8 and on | frozen for 15 minutes each |
+| 4 | the game is frozen for 1 minute: "Too loud. The game is frozen for 1 minute." |
+| 5 to 8, 9 to 12, 13 to 16 | the three warnings again, then a freeze of 2, 5 and 10 minutes |
+| every four after them | the three warnings, then 15 minutes |
 
 A frozen game is stopped where it is, not quit, under a countdown; it goes
 on when the time is over, and the TV says "You can play again. No yelling,

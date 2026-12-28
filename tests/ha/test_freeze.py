@@ -260,7 +260,7 @@ WARNINGS = [
 
 @pytest.mark.parametrize(
     ("count", "minutes"),
-    [(1, 0), (2, 0), (3, 0), (4, 1), (5, 2), (6, 5), (7, 10), (8, 15), (20, 15)],
+    [(1, 0), (2, 0), (3, 0), (4, 1), (5, 0), (7, 0), (8, 2), (12, 5), (16, 10), (20, 15), (23, 0), (24, 15)],
 )
 def test_the_steps(count, minutes):
     from custom_components.batocera.box import yell_step
@@ -303,9 +303,11 @@ async def test_the_ladder(hass, mqtt_mock, setup, daemon, tts):
     await yells(hass, 3)
     assert asked(tts) == WARNINGS
     assert daemon.requests == []
-    await yells(hass, 5, minute=1)
+    await yells(hass, 17, minute=1)
     assert freezes(daemon) == [60, 120, 300, 600, 900]
-    assert asked(tts)[3:] == [
+    said = asked(tts)
+    assert [said[n:n + 3] for n in range(0, 20, 4)] == [WARNINGS] * 5
+    assert said[3::4] == [
         f"Too loud. The game is frozen for {span}."
         for span in ("1 minute", "2 minutes", "5 minutes", "10 minutes", "15 minutes")
     ]
@@ -348,7 +350,8 @@ async def test_a_yell_under_another_lock_is_only_counted(hass, mqtt_mock, setup,
     assert hass.states.get(YELLS).state == "4"
     # The ladder stands where the count left it.
     await call(hass, "number", "set_value", "number.arcade_play_block", value=0)
-    await yells(hass, 1, minute=1)
+    await yells(hass, 4, minute=1)
+    assert asked(tts)[:3] == WARNINGS
     assert freezes(daemon) == [120]
 
 
@@ -414,6 +417,8 @@ async def test_next(hass, mqtt_mock, setup, daemon, tts):
     await yells(hass, 3)
     assert following() == 1
     await yells(hass, 1, minute=1)
+    assert following() == "warning"
+    await yells(hass, 3, minute=2)
     assert following() == 2
 
 
