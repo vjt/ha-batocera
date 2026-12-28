@@ -70,6 +70,14 @@ class MeterTest(unittest.TestCase):
                 meter.state(True)
                 self.assertEqual(meter.line(), "-inf -inf 0 0 1 0")
 
+    def test_loud_is_loud_for_most_of_the_second(self):
+        for loud, level in ((20, "-40.0"), (60, "-6.0")):  # frames of a hundred: a knock on the pad, a voice
+            with self.subTest(loud):
+                meter = mic.Meter()
+                for i in range(100):
+                    meter.audio(i, [16384 if i < loud else 327] * 480)
+                self.assertEqual(meter.line(), f"{level} -6.0 100 0 ? 0")
+
     def test_reports_that_do_not_decode(self):
         meter = mic.Meter()
         meter.audio(7, [])  # heard, but libopus made nothing of it

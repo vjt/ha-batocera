@@ -78,13 +78,16 @@ flowchart LR
   pad's hidraw node, and looks again every 5 seconds while pads are named
   (60 seconds, for the pads and their batteries, while none is). The reader
   turns the pad's microphone on, decodes its audio with `libopus` and prints
-  one line a second, `<rms> <peak> <frames> <lost> <muted> <failed>`, e.g.
-  `-53.3 -30.1 99 0 0 0`: RMS and peak in dBFS (one decimal, `-inf` for
+  one line a second, `<level> <peak> <frames> <lost> <muted> <failed>`, e.g.
+  `-53.3 -30.1 99 0 0 0`: level and peak in dBFS (one decimal, `-inf` for
   silence), the audio reports decoded and missed, whether the pad's mute
   button is on (`1`, `0`, `?` until the pad says), and the audio reports
   heard that would not decode. A line with no audio decoded while the pad
   is not muted (the pad sends nothing, or nothing that decodes) is warned
-  of in the log once per reader: that silence is not the room's. No audio
+  of in the log once per reader: that silence is not the room's. The level
+  is the median RMS of the second's 10 ms frames, not the RMS of the whole
+  second: a pad that is knocked gives a few frames at full scale, whose
+  energy alone makes the whole second loud. No audio
   leaves the reader process: the daemon, the logs and the broker only ever
   see those numbers. The reader turns the microphone off when it ends, on SIGTERM, on
   a closed pipe or on an error, but a reader killed or dead may not have:
@@ -244,7 +247,7 @@ Files on the box:
 | `/userdata/system/ha-batocera/ha-batocera.conf` | `device=` and, optionally, `topic_prefix=` (default `batocera`), `screen_every=` and `wake_on_lan=` (`on` or `off`, default `off`) |
 | `/userdata/system/ha-batocera/mosquitto_pub`, `mosquitto_sub` | broker options, one per line: `-h mqtt.example.lan`, `-p 1883`, `-u user`, `-P password`; TLS options such as `--cafile` work too |
 | `/userdata/system/logs/ha-batocera.log` | the daemon's log |
-| `/userdata/system/logs/ha-batocera-mic.log` | a line a second per listening pad: `<pad> <rms> <peak> <frames> <lost>` (dBFS), to set the threshold by; two files of 5 MB at most (`.1` the older); made at the first line, so a box whose pads never listened has none |
+| `/userdata/system/logs/ha-batocera-mic.log` | a line a second per listening pad: `<pad> <level> <peak> <frames> <lost>` (dBFS), to set the threshold by; two files of 5 MB at most (`.1` the older); made at the first line, so a box whose pads never listened has none |
 | `/userdata/system/ha-batocera/mic.py`, `overlay.py` | the pads' microphone reader, and the warning triangle and a freeze's countdown, started by the daemon |
 | `/var/run/ha-batocera.mute` | while the microphone is on: the value `ignore_mic_mute_button` had before; gone once it is off |
 

@@ -848,7 +848,7 @@ class MicCase(TempDirTest):
         return self.readers.started[-1][0]
 
     def hear(self, db, pad=GREY, times=1):
-        """A second of the pad's reader at db dBFS RMS, times over."""
+        """A second of the pad's reader at db dBFS, times over."""
         for _ in range(times):
             self.clock.t += 1
             self.d.on_mic((pad, self.d.readers[pad][0], f"{db:.1f} -3.0 99 0 0 0"))
@@ -1535,7 +1535,7 @@ class YellTest(MicCase):
         self.assertEqual(hb.mic_level("-53.3 -30.1 99 0 0 2"), hb.Level(-53.3, -30.1, 99, 0, False, 2))
         self.assertIs(hb.mic_level("-53.3 -30.1 99 0 1 0").muted, True)
         silent = hb.mic_level("-inf -inf 0 0 ? 0")
-        self.assertEqual(silent.rms, -math.inf)
+        self.assertEqual(silent.db, -math.inf)
         self.assertIsNone(silent.muted)
         self.assertIsInstance(hb.mic_level(hb.mic.Meter().line()), hb.Level)
         for line in ("", "a b c d e f", "-53.3 -30.1 99 0 0", "-53.3 -30.1 99 0 2 0", "-53.3 -30.1 99 0 0 x"):

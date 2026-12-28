@@ -365,8 +365,9 @@ Microphone, the threshold, the yell guard, Reset yells and End freeze take
 an admin, as the limits do.
 
 `number.arcade_yell_threshold` sets the loudness in dBFS, from -40 to -10,
--25 by default; lower is more sensitive. It is a yell when 8 of the last 12
-seconds are above it. After a yell the box is deaf for 30 seconds, and
+-25 by default; lower is more sensitive. A second is above it when its sound
+is for at least half of it: a knock on the pad is too short to count. It is a
+yell when 8 of the last 12 seconds are above it. After a yell the box is deaf for 30 seconds, and
 while it speaks.
 
 A pad whose hidraw node another program reads does not listen: its `state`
